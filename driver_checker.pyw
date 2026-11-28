@@ -452,7 +452,7 @@ STARTUP_RULES = [
      "Runs your graphics card's control panel and display features."),
     (ADVICE_OFF, ["steam", "epicgames", "epic games", "battle.net", "blizzard", "eadesktop", "ea app", "origin",
                   "ubisoft", "upc.exe", "uplay", "galaxyclient", "gog galaxy", "riotclient", "riot client",
-                  "rockstar", "launcher"],
+                  "rockstar", "jagex", "launcher"],
      "Game launcher. It opens when you start a game; at startup it can download updates and use your network."),
     (ADVICE_OFF, ["discord", "spotify", "teams", "skype", "zoom", "slack", "whatsapp", "telegram", "messenger",
                   "ituneshelper", "itunes", "copilot", "cortana", "msedge"],
@@ -499,6 +499,10 @@ def startup_advice(item):
     if "microsoft" in (item.get("Publisher") or "").lower():
         return ADVICE_KEEP, "Part of Windows or another Microsoft program."
     return ADVICE_CHOICE, "Not on the known list. Right-click and pick 'Search online' if you're not sure what it is."
+
+
+def is_game_launcher(item):
+    return startup_advice(item)[1].startswith("Game launcher")
 
 
 def when_text(when):
@@ -950,9 +954,21 @@ class StartupWindow(tk.Toplevel):
 
     def offer_end(self, items):
         running = [i for i in items if not i["Enabled"] and i.get("Running")]
-        if running and messagebox.askyesno("Startup Programs", f"{len(running)} of these are running right now. "
-                                           "Close them now too? This frees up your network and memory right away.",
-                                           parent=self):
+        # Never close game launchers on their own: that can log you out or break a running game
+        launchers = [i for i in running if is_game_launcher(i)]
+        running = [i for i in running if not is_game_launcher(i)]
+        note = ""
+        if launchers:
+            note = ("\n\nLeft open (close these yourself when you're done playing): "
+                    + ", ".join(i["Name"] for i in launchers))
+        if not running:
+            if launchers:
+                self.status.config(text="Turned off. Game launchers stay open until you close them.")
+            return
+        names = "\n".join(f"  -  {i['Name']}" for i in running)
+        if messagebox.askyesno("Startup Programs", f"These are running right now:\n\n{names}\n\n"
+                               "Close them now too? This frees up your network and memory right away. "
+                               "Save any work in them first." + note, parent=self):
             self.end(running)
 
     def end_selected(self):
@@ -961,9 +977,16 @@ class StartupWindow(tk.Toplevel):
             messagebox.showinfo("Startup Programs", "Pick something that's running now.", parent=self)
             return
         keep = [i for i in items if i["Advice"] == ADVICE_KEEP]
-        if keep and not messagebox.askyesno("Startup Programs", "These are marked Keep:\n\n"
-                                            + "\n".join(f"  -  {i['Name']}" for i in keep)
-                                            + "\n\nClose them anyway?", parent=self):
+        launchers = [i for i in items if is_game_launcher(i)]
+        warning = ""
+        if keep:
+            warning += "These are marked Keep: " + ", ".join(i["Name"] for i in keep) + ".\n\n"
+        if launchers:
+            warning += ("Closing a game launcher while it's open can log you out or break a game that's "
+                        "running. Close your games first.\n\n")
+        names = "\n".join(f"  -  {i['Name']}" for i in items)
+        if not messagebox.askyesno("Startup Programs", f"Close these now?\n\n{names}\n\n{warning}"
+                                   "Save any work in them first.", parent=self):
             return
         self.end(items)
 
