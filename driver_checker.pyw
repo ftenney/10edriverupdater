@@ -8,6 +8,9 @@ How it finds updates:
   hardware ID. That is the same check Device Manager uses, so you only see
   updates made for your hardware.
 
+For graphics cards it also asks NVIDIA, AMD and Intel directly for their
+newest driver, since they release faster than Windows Update.
+
 Uses only built-in Python (Tkinter) and built-in Windows tools.
 
 Run:        pythonw driver_checker.pyw
@@ -24,8 +27,12 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.error
+import urllib.request
 import webbrowser
-from datetime import datetime
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
+from urllib.parse import unquote
 from tkinter import messagebox, ttk
 
 APP_NAME = "Driver Checker"
@@ -70,13 +77,14 @@ DEVICE_ERRORS = {
 
 # Status labels, in the order they sort
 ST_UPDATE = "Update ready"
+ST_MAKER = "Maker update"
 ST_NODRIVER = "No driver"
 ST_PROBLEM = "Problem"
 ST_DISABLED = "Turned off"
 ST_OK = "Up to date"
 ST_UNKNOWN = "Not checked"
-STATUS_ORDER = [ST_UPDATE, ST_NODRIVER, ST_PROBLEM, ST_DISABLED, ST_OK, ST_UNKNOWN]
-NEEDS_ATTENTION = {ST_UPDATE, ST_NODRIVER, ST_PROBLEM}
+STATUS_ORDER = [ST_UPDATE, ST_MAKER, ST_NODRIVER, ST_PROBLEM, ST_DISABLED, ST_OK, ST_UNKNOWN]
+NEEDS_ATTENTION = {ST_UPDATE, ST_MAKER, ST_NODRIVER, ST_PROBLEM}
 
 
 # --------------------------------------------------------------------------
@@ -190,6 +198,12 @@ foreach ($u in $chosen) {
 Say @{ Stage = 'finished'; Total = $total; Reboot = $reboot }
 """
 
+AMD_VERSION_SCRIPT = r"""
+$key = (Get-PnpDeviceProperty -InstanceId '__ID__' -KeyName DEVPKEY_Device_Driver).Data
+$v = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$key" -ErrorAction SilentlyContinue).RadeonSoftwareVersion
+ConvertTo-Json -InputObject @($v) -Compress
+"""
+
 GUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -291,6 +305,23 @@ class WindowsBackend:
     def open_device_manager(self):
         os.startfile("devmgmt.msc")
 
+    def latest_driver(self, vendor, card_name):
+        if vendor == "NVIDIA":
+            return latest_nvidia(card_name)
+        if vendor == "AMD":
+            return latest_amd()
+        if vendor == "Intel":
+            return latest_intel()
+        raise LookupError("Unknown graphics maker.")
+
+    def amd_software_version(self, device_id):
+        """AMD stores its Adrenalin version (like 26.11.2) next to the driver settings."""
+        try:
+            out = self.run(AMD_VERSION_SCRIPT.replace("__ID__", device_id.replace("'", "''")))
+            return out[0] if out and out[0] else None
+        except Exception:
+            return None
+
 
 # --------------------------------------------------------------------------
 # Demo backend: fake data so you can try the window on any computer
@@ -372,6 +403,17 @@ class DemoBackend:
     def open_device_manager(self):
         messagebox.showinfo(APP_NAME, "Demo mode: this would open Device Manager.")
 
+    def latest_driver(self, vendor, card_name):
+        time.sleep(0.5)
+        if vendor == "NVIDIA":
+            return {"Latest": "621.40", "Date": "2026-11-24", "Url": "https://www.nvidia.com/en-us/drivers/details/288690/"}
+        if vendor == "Intel":
+            return {"Latest": "32.0.101.8629", "Date": None, "Url": INTEL_DRIVERS_URL}
+        raise LookupError("Demo mode has no data for this maker.")
+
+    def amd_software_version(self, device_id):
+        return None
+
 
 # --------------------------------------------------------------------------
 # Data helpers
@@ -407,6 +449,8 @@ def device_status(d, checked):
     code = d.get("ErrorCode") or 0
     if d.get("Update"):
         return ST_UPDATE
+    if (d.get("Gpu") or {}).get("Newer"):
+        return ST_MAKER
     if code == 28:
         return ST_NODRIVER
     if code in (22, 29):
@@ -445,6 +489,123 @@ def nvidia_version(windows_version):
         return windows_version
     digits = (parts[2] + parts[3])[-5:]
     return f"{digits[:3]}.{digits[3:]}"
+
+
+# --------------------------------------------------------------------------
+# Graphics check: asks NVIDIA, AMD and Intel for their newest driver
+# --------------------------------------------------------------------------
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/130.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+NV_PRODUCTS_URL = "https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=3"
+NV_DRIVER_URL = ("https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php"
+                 "?func=DriverManualLookup&psid={psid}&pfid={pfid}&osID=57&languageCode=1033&beta=0"
+                 "&isWHQL=1&dltype=-1&dch=1&upCRD=0&qnf=0&sort1=1&numberOfResults=1")
+AMD_DRIVERS_URL = "https://www.amd.com/en/support/download/drivers.html"
+INTEL_DRIVERS_URL = "https://www.intel.com/content/www/us/en/download/785597/intel-arc-iris-xe-graphics-windows.html"
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers=BROWSER_HEADERS)
+    with urllib.request.urlopen(request, timeout=25) as response:
+        return response.read().decode("utf-8", errors="replace")
+
+
+def version_tuple(text):
+    return tuple(int(x) for x in re.findall(r"\d+", text or ""))
+
+
+def plain_card_name(name):
+    name = (name or "").lower().replace("(r)", "").replace("(tm)", "")
+    name = re.sub(r"^\s*nvidia\s+", "", name)
+    return re.sub(r"\s+", " ", name).strip()
+
+
+def latest_nvidia(card_name):
+    """Finds your card in NVIDIA's product list, then asks NVIDIA's driver search for its newest driver."""
+    root = ET.fromstring(fetch(NV_PRODUCTS_URL))
+    wanted = plain_card_name(card_name)
+    for item in root.iter("LookupValue"):
+        if plain_card_name(item.findtext("Name")) == wanted:
+            series, product = item.get("ParentID"), item.findtext("Value")
+            break
+    else:
+        raise LookupError(f"NVIDIA's driver search doesn't list '{card_name}'.")
+    data = json.loads(fetch(NV_DRIVER_URL.format(psid=series, pfid=product)))
+    info = data["IDS"][0]["downloadInfo"]
+    date = datetime.strptime(info["ReleaseDateTime"].strip(), "%a %b %d, %Y").strftime("%Y-%m-%d")
+    return {"Latest": info["Version"], "Date": date,
+            "Url": info.get("DetailsURL") or GPU_VENDORS["VEN_10DE"][1],
+            "Name": unquote(info.get("Name") or "")}
+
+
+def latest_amd():
+    """Reads the newest Adrenalin version from the installer link on AMD's driver page."""
+    page = fetch(AMD_DRIVERS_URL)
+    found = re.findall(r"adrenalin-edition-(\d+\.\d+\.\d+)-[a-z]+-(\d{6})", page)
+    if not found:
+        raise LookupError("AMD's page didn't list a version.")
+    version, stamp = max(found, key=lambda f: version_tuple(f[0]))
+    return {"Latest": version, "Date": f"20{stamp[:2]}-{stamp[2:4]}-{stamp[4:]}", "Url": AMD_DRIVERS_URL}
+
+
+def latest_intel():
+    """Reads the newest version from Intel's Arc and Iris Xe graphics driver page."""
+    page = fetch(INTEL_DRIVERS_URL)
+    found = set(re.findall(r"\b(3\d\.0\.101\.\d{4})\b", page))
+    if not found:
+        raise LookupError("Intel's page didn't list a version.")
+    return {"Latest": max(found, key=version_tuple), "Date": None, "Url": INTEL_DRIVERS_URL}
+
+
+def graphics_cards(devices):
+    return [d for d in devices if (d.get("Class") or "").upper() == "DISPLAY" and gpu_vendor(d)[0]]
+
+
+def check_graphics(devices, backend):
+    """Compares each graphics card's driver with the maker's newest one. Keyed by DeviceID."""
+    results = {}
+    for d in graphics_cards(devices):
+        vendor, page = gpu_vendor(d)
+        page = INTEL_DRIVERS_URL if vendor == "Intel" else page
+        result = {"Vendor": vendor, "Newer": None, "Url": page, "Note": ""}
+        installed = d.get("Version") or ""
+        try:
+            info = backend.latest_driver(vendor, d.get("Name"))
+            result.update(info)
+            if vendor == "NVIDIA":
+                installed = nvidia_version(installed)
+                result["Newer"] = version_tuple(info["Latest"]) > version_tuple(installed)
+            elif vendor == "Intel":
+                parts = version_tuple(installed)
+                if len(parts) == 4 and parts[0] < 32 and parts[3] < 3000:
+                    result["Note"] = ("This older Intel chip (6th to 10th gen) uses a separate driver "
+                                      "that Intel no longer updates often. Windows Update covers it.")
+                else:
+                    result["Newer"] = version_tuple(info["Latest"]) > parts
+            elif vendor == "AMD":
+                software = backend.amd_software_version(d.get("DeviceID") or "")
+                if software:
+                    installed = software
+                    result["Newer"] = version_tuple(info["Latest"]) > version_tuple(software)
+                elif d.get("Date") and info.get("Date"):
+                    # No Adrenalin version on record: compare dates, allowing for build time
+                    release = datetime.strptime(info["Date"], "%Y-%m-%d") - timedelta(days=21)
+                    result["Newer"] = datetime.strptime(d["Date"], "%Y-%m-%d") < release
+                    result["Note"] = "Compared by date, since this PC doesn't record the AMD Software version."
+        except urllib.error.HTTPError as error:
+            result["Error"] = f"{vendor}'s site turned down the automatic check (error {error.code})."
+        except urllib.error.URLError:
+            result["Error"] = f"couldn't reach {vendor}'s site. Check your internet connection."
+        except Exception as error:
+            result["Error"] = str(error) or error.__class__.__name__
+        result["Installed"] = installed
+        results[d.get("DeviceID")] = result
+    return results
 
 
 # --------------------------------------------------------------------------
@@ -495,6 +656,7 @@ class DriverCheckerApp(tk.Tk):
         self.rows = []
         self.checked = False
         self.selected_updates = set()
+        self.gpu_results = {}
         self.busy = False
         self.events = queue.Queue()
 
@@ -576,7 +738,7 @@ class DriverCheckerApp(tk.Tk):
         band.pack(fill="x")
         tk.Label(band, text="Driver Checker", bg=NAVY, fg=WHITE, font=self.font_title,
                  padx=10, pady=6).pack(side="left")
-        tk.Label(band, text="Driver updates straight from Windows Update. No ads, no fees.",
+        tk.Label(band, text="Drivers from Windows Update and your graphics card maker. No ads, no fees.",
                  bg=NAVY, fg=WHITE, font=self.font, padx=10).pack(side="left")
         self.admin_label = tk.Label(band, bg=NAVY, fg=WHITE, font=self.font_bold, padx=10)
         self.admin_label.pack(side="right")
@@ -608,8 +770,8 @@ class DriverCheckerApp(tk.Tk):
         self.devmgr_btn = Win31Button(row2, text="Device Manager", font=self.font,
                                       command=self.open_device_manager)
         self.devmgr_btn.pack(side="right")
-        self.gpu_btn = Win31Button(row2, text="Graphics Maker Site", font=self.font,
-                                   command=self.open_gpu_site, state="disabled")
+        self.gpu_btn = Win31Button(row2, text="Check Graphics Driver", font=self.font,
+                                   command=self.check_graphics_now, state="disabled")
         self.gpu_btn.pack(side="right", padx=(0, 6))
 
         # Summary line
@@ -726,7 +888,12 @@ class DriverCheckerApp(tk.Tk):
             self.events.put(lambda: self.status.config(
                 text="Asking Windows Update for drivers made for your hardware. This can take a minute or two..."))
             updates = self.backend.find_updates()
-            return devices, updates
+            gpu = {}
+            if graphics_cards(devices):
+                self.events.put(lambda: self.status.config(
+                    text="Asking NVIDIA, AMD and Intel for their newest graphics drivers..."))
+                gpu = check_graphics(devices, self.backend)
+            return devices, updates, gpu
 
         self.run_task(work, self._scan_done, "Reading the drivers on this PC...")
 
@@ -741,15 +908,21 @@ class DriverCheckerApp(tk.Tk):
             self.status.config(text="Scan stopped.")
             messagebox.showerror(APP_NAME, str(error))
             return
-        devices, updates = result
+        devices, updates, gpu = result
         self.devices = devices
+        self.gpu_results = gpu
         self.rows = merge_updates(devices, updates)
         self.checked = True
         self.selected_updates = {u["ID"] for u in updates}
         self.refresh_list()
         count = len(updates)
+        makers = sorted({g["Vendor"] for g in gpu.values() if g.get("Newer")})
+        maker_note = (f" {' and '.join(makers)} also {'have' if len(makers) > 1 else 'has'} a newer graphics driver: "
+                      "click Check Graphics Driver.") if makers else ""
         if count:
-            self.status.config(text=f"Found {count} driver update(s). Uncheck any you want to skip, then click Install Checked.")
+            self.status.config(text=f"Found {count} driver update(s). Uncheck any you want to skip, then click Install Checked." + maker_note)
+        elif makers:
+            self.status.config(text="Windows Update has nothing newer." + maker_note)
         else:
             self.status.config(text="Windows Update has no newer drivers for this PC. You're up to date.")
         self.install_btn.config(state="normal" if self.selected_updates else "disabled")
@@ -766,6 +939,8 @@ class DriverCheckerApp(tk.Tk):
             return (STATUS_ORDER.index(device_status(d, self.checked)),
                     (d.get("Class") or "~").upper(), (d.get("Name") or "").lower())
 
+        for d in self.rows:
+            d["Gpu"] = self.gpu_results.get(d.get("DeviceID"))
         shown = 0
         for i, d in sorted(enumerate(self.rows), key=lambda x: sort_key(x[1])):
             status = device_status(d, self.checked)
@@ -781,7 +956,10 @@ class DriverCheckerApp(tk.Tk):
                 update_text = u.get("Title") or "Update"
                 if u.get("Date"):
                     update_text += f"  ({u['Date']})"
-            tag = {"Update ready": "update", ST_PROBLEM: "problem", ST_NODRIVER: "problem",
+            elif status == ST_MAKER:
+                g = d["Gpu"]
+                update_text = f"{g['Vendor']} {g['Latest']}" + (f"  ({g['Date']})" if g.get("Date") else "") + " - from maker"
+            tag = {ST_UPDATE: "update", ST_MAKER: "update", ST_PROBLEM: "problem", ST_NODRIVER: "problem",
                    ST_DISABLED: "dim"}.get(status, "ok")
             self.tree.insert("", "end", iid=str(i), tags=(tag,), values=(
                 pick, status, d.get("Name") or "-", (d.get("Class") or (u or {}).get("Class") or "-").title(),
@@ -793,8 +971,7 @@ class DriverCheckerApp(tk.Tk):
                 self.tree.selection_set(iid)
                 self.tree.see(iid)
         self._update_summary()
-        has_gpu = any(gpu_vendor(d)[0] and (d.get("Class") or "").upper() == "DISPLAY" for d in self.rows)
-        self.gpu_btn.config(state="normal" if has_gpu else "disabled")
+        self.gpu_btn.config(state="normal" if graphics_cards(self.rows) and not self.busy else "disabled")
         if not shown and self.rows:
             self.details.config(text="Nothing needs your attention. Pick 'Everything' to see all drivers.")
 
@@ -804,9 +981,12 @@ class DriverCheckerApp(tk.Tk):
         drivers = sum(1 for d in self.rows if d.get("Version"))
         parts = [f"{drivers} drivers installed"]
         if self.checked:
-            parts.append(f"{len(updates)} update(s) ready" if updates else "all up to date")
+            parts.append(f"{len(updates)} update(s) ready" if updates else "no Windows Update drivers")
         else:
             parts.append("updates not checked yet")
+        makers = sum(1 for g in self.gpu_results.values() if g.get("Newer"))
+        if makers:
+            parts.append(f"{makers} graphics update(s) from maker")
         parts.append(f"{problems} device problem(s)" if problems else "no device problems")
         self.summary.config(text="   |   ".join(parts))
 
@@ -880,8 +1060,19 @@ class DriverCheckerApp(tk.Tk):
 
         vendor, _ = gpu_vendor(d)
         if vendor and (d.get("Class") or "").upper() == "DISPLAY":
-            lines.append(f"Graphics tip: {vendor} often releases drivers before Windows Update gets them. "
-                         "Click 'Graphics Maker Site' for the newest one.")
+            g = d.get("Gpu")
+            if not g:
+                lines.append(f"Not checked with {vendor} yet. Click 'Check Graphics Driver'.")
+            elif g.get("Error"):
+                lines.append(f"Couldn't check {vendor}'s site: {g['Error']}")
+            elif g.get("Newer"):
+                when = f", released {g['Date']}" if g.get("Date") else ""
+                lines.append(f"{vendor} has a newer driver: {g['Latest']}{when}. You have {g['Installed']}. "
+                             "Click 'Check Graphics Driver' to download it.")
+            elif g.get("Newer") is False:
+                lines.append(f"Checked with {vendor}: you have their newest driver ({g['Latest']}).")
+            if g and g.get("Note"):
+                lines.append(g["Note"])
         if not u and (d.get("Date") or "").startswith("2006-06-21"):
             lines.append("This is a built-in Windows driver. Its 2006 date is normal; Windows updates it with the system.")
         self.details.config(text="\n".join(lines))
@@ -969,25 +1160,48 @@ class DriverCheckerApp(tk.Tk):
 
     # ---- other buttons ----
 
-    def open_gpu_site(self):
-        vendors = {}
-        for d in self.rows:
-            name, url = gpu_vendor(d)
-            if name and (d.get("Class") or "").upper() == "DISPLAY":
-                vendors[name] = url
-        # Prefer the selected card, then dedicated cards over Intel built-in graphics
-        sel = self.tree.selection()
-        if sel:
-            name, url = gpu_vendor(self.rows[int(sel[0])])
-            if name and (self.rows[int(sel[0])].get("Class") or "").upper() == "DISPLAY":
-                vendors = {name: url}
-        if len(vendors) > 1 and "Intel" in vendors:
-            del vendors["Intel"]
-        for name, url in vendors.items():
-            if self.backend.demo:
-                messagebox.showinfo(APP_NAME, f"Demo mode: this would open the official {name} driver page.")
-            else:
-                webbrowser.open(url)
+    def check_graphics_now(self):
+        if self.busy:
+            return
+        devices = self.devices
+
+        def work():
+            return check_graphics(devices, self.backend)
+
+        self.run_task(work, self._graphics_done, "Asking NVIDIA, AMD and Intel for their newest graphics drivers...")
+
+    def _graphics_done(self, results, error):
+        if error:
+            messagebox.showerror(APP_NAME, f"The graphics check stopped: {error}")
+            return
+        self.gpu_results = results
+        self.refresh_list()
+        self.status.config(text="Graphics check done.")
+        names = {d.get("DeviceID"): d.get("Name") for d in self.devices}
+        newer = [(k, g) for k, g in results.items() if g.get("Newer")]
+        for key, g in newer:
+            when = f" (released {g['Date']})" if g.get("Date") else ""
+            if messagebox.askyesno(APP_NAME, f"{names.get(key)}\n\nYou have: {g['Installed']}\n"
+                                   f"{g['Vendor']} has: {g['Latest']}{when}\n\n"
+                                   f"Open {g['Vendor']}'s download page?"):
+                if self.backend.demo:
+                    messagebox.showinfo(APP_NAME, f"Demo mode: this would open {g['Url']}")
+                else:
+                    webbrowser.open(g["Url"])
+        if not newer:
+            lines = []
+            for key, g in results.items():
+                if g.get("Error"):
+                    lines.append(f"{names.get(key)}: couldn't check ({g['Error']})")
+                elif g.get("Newer") is False:
+                    lines.append(f"{names.get(key)}: up to date ({g['Installed']})")
+                else:
+                    lines.append(f"{names.get(key)}: {g.get('Note') or 'no answer from the maker'}")
+            messagebox.showinfo(APP_NAME, "\n\n".join(lines) or "No graphics card found.")
+            for key, g in results.items():
+                if g.get("Error") and not self.backend.demo and messagebox.askyesno(
+                        APP_NAME, f"Open {g['Vendor']}'s driver page to check by hand?"):
+                    webbrowser.open(g["Url"])
 
     def open_device_manager(self):
         self.backend.open_device_manager()
@@ -999,12 +1213,14 @@ class DriverCheckerApp(tk.Tk):
             "2. Updates come checked. Uncheck any you want to skip (click the [X]).\n\n"
             "3. Install Checked makes a restore point, then downloads and installs each update.\n\n"
             "Status meanings:\n"
-            "  Update ready - a newer driver exists for this device\n"
+            "  Update ready - Windows Update has a newer driver for this device\n"
+            "  Maker update - NVIDIA, AMD or Intel has a newer graphics driver\n"
             "  Problem - the device has an error; an update or Device Manager can fix it\n"
             "  No driver - Windows has no driver installed for this device\n"
             "  Up to date - Windows Update has nothing newer\n\n"
-            "Graphics cards: NVIDIA, AMD and Intel release drivers faster than Windows Update. "
-            "Use 'Graphics Maker Site' to get the newest one from the maker.\n\n"
+            "Graphics cards: NVIDIA, AMD and Intel release drivers faster than Windows Update, "
+            "so each scan also asks them for their newest driver. Click 'Check Graphics Driver' "
+            "to check again and open the maker's download page.\n\n"
             "To undo an update: search the Start menu for 'Create a restore point', "
             "click System Restore, and pick the 'Before Driver Checker updates' point."))
 

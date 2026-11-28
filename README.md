@@ -10,7 +10,17 @@ A small, free driver updater for Windows with a Windows 3.11-style window. No ad
 2. Asks Windows Update which newer drivers exist for your exact hardware, and matches each one to your devices by hardware ID.
 3. Flags devices that have errors or no driver.
 4. Makes a restore point, then downloads and installs the updates you check.
-5. Opens the official NVIDIA, AMD, or Intel page for your graphics card. Those makers release drivers faster than Windows Update.
+5. Checks your graphics card with its maker, since NVIDIA, AMD, and Intel release drivers faster than Windows Update. Cards with a newer driver show **Maker update**, and **Check Graphics Driver** opens the download page.
+
+## Where graphics driver info comes from
+
+| Maker | Source |
+|---|---|
+| NVIDIA | NVIDIA's driver search service, for your exact card |
+| AMD | The newest Adrenalin version listed on AMD's driver page |
+| Intel | The newest version listed on Intel's Arc and Iris Xe driver page |
+
+If a maker's site doesn't answer, the app says so and offers to open the page so you can check by hand.
 
 ## Run it
 
