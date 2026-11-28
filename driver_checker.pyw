@@ -551,6 +551,29 @@ def device_status(d, checked):
     return ST_OK if checked else ST_UNKNOWN
 
 
+# Windows' internal device groups, in plain words
+TYPE_NAMES = {
+    "AUDIOENDPOINT": "Speaker / mic", "AUDIOPROCESSINGOBJECT": "Audio effects", "MEDIA": "Sound",
+    "BATTERY": "Battery", "BIOMETRIC": "Fingerprint / face", "BLUETOOTH": "Bluetooth",
+    "CAMERA": "Camera", "COMPUTE": "AI chip", "COMPUTEACCELERATOR": "AI chip", "DISKDRIVE": "Disk",
+    "DISPLAY": "Graphics", "EXTENSION": "Driver add-on", "FIRMWARE": "Firmware",
+    "HDC": "Storage controller", "SCSIADAPTER": "Storage controller", "HIDCLASS": "Input device",
+    "IMAGE": "Scanner / camera", "KEYBOARD": "Keyboard", "MONITOR": "Monitor", "MOUSE": "Mouse / touchpad",
+    "NET": "Network", "NETSERVICE": "Network", "NETTRANS": "Network", "NETCLIENT": "Network",
+    "PORTS": "Ports", "PRINTER": "Printer", "PRINTQUEUE": "Printer", "PROCESSOR": "Processor",
+    "SECURITYDEVICES": "Security chip", "SENSOR": "Sensor", "SMARTCARDREADER": "Card reader",
+    "SOFTWARECOMPONENT": "Software part", "SOFTWAREDEVICE": "Software device", "SYSTEM": "System",
+    "UCM": "USB-C", "USB": "USB", "USBDEVICE": "USB", "VOLUME": "Storage", "VOLUMESNAPSHOT": "Storage",
+    "WPD": "Phone / portable", "MTD": "Memory card", "SDHOST": "Card reader", "MEMORYTECHNOLOGYDRIVER": "Memory card",
+}
+
+
+def type_name(device_class):
+    if not device_class:
+        return "-"
+    return TYPE_NAMES.get(device_class.upper().replace(" ", ""), device_class.title())
+
+
 def age_text(date_text):
     if not date_text:
         return "unknown"
@@ -877,7 +900,7 @@ class DriverCheckerApp(tk.Tk):
         self.tree = ttk.Treeview(well, columns=self.COLUMNS, show="headings", selectmode="browse")
         headings = {"pick": "Install", "status": "Status", "device": "Device", "class": "Type",
                     "version": "Installed", "date": "Driver Date", "update": "Available Update"}
-        widths = {"pick": 60, "status": 100, "device": 280, "class": 90, "version": 120, "date": 90, "update": 260}
+        widths = {"pick": 60, "status": 100, "device": 260, "class": 115, "version": 120, "date": 90, "update": 260}
         for col in self.COLUMNS:
             self.tree.heading(col, text=headings[col], anchor="w")
             self.tree.column(col, width=self.px(widths[col]), minwidth=self.px(40),
@@ -1061,7 +1084,7 @@ class DriverCheckerApp(tk.Tk):
             tag = {ST_UPDATE: "update", ST_MAKER: "update", ST_PROBLEM: "problem", ST_NODRIVER: "problem",
                    ST_DISABLED: "dim"}.get(status, "ok")
             self.tree.insert("", "end", iid=str(i), tags=(tag,), values=(
-                pick, status, d.get("Name") or "-", (d.get("Class") or (u or {}).get("Class") or "-").title(),
+                pick, status, d.get("Name") or "-", type_name(d.get("Class") or (u or {}).get("Class")),
                 version, d.get("Date") or "-", update_text))
             shown += 1
 
@@ -1135,6 +1158,10 @@ class DriverCheckerApp(tk.Tk):
         lines = []
         maker = d.get("Maker") or "unknown maker"
         lines.append(f"{d.get('Name') or 'Unknown device'}  -  {maker}")
+        if d.get("Class"):
+            lines.append(f"Type: {type_name(d['Class'])} (Windows group: {d['Class'].title()})")
+        if (d.get("Class") or "").upper() == "IMAGE" and re.search(r"envy|officejet|deskjet|laserjet|pixma|epson|brother|printer|mfp", (d.get("Name") or "").lower()):
+            lines.append("This is the scanner part of an all-in-one printer. The printer part is listed separately.")
         if d.get("Version"):
             shown = d["Version"]
             if gpu_vendor(d)[0] == "NVIDIA" and (d.get("Class") or "").upper() == "DISPLAY":
@@ -1167,7 +1194,7 @@ class DriverCheckerApp(tk.Tk):
             elif g.get("Newer"):
                 when = f", released {g['Date']}" if g.get("Date") else ""
                 lines.append(f"{vendor} has a newer driver: {g['Latest']}{when}. You have {g['Installed']}. "
-                             "Click 'Check Graphics Driver' to download it.")
+                             "Click 'Check Graphics Driver' to get it.")
             elif g.get("Newer") is False:
                 lines.append(f"Checked with {vendor}: you have their newest driver ({g['Latest']}).")
             if g and g.get("Note"):
