@@ -499,8 +499,14 @@ class DriverCheckerApp(tk.Tk):
         self.events = queue.Queue()
 
         self.title(APP_NAME + (" (demo)" if backend.demo else ""))
-        self.geometry("1020x660")
-        self.minsize(820, 500)
+        # Windows display scaling (125%, 150%...) enlarges text; scale pixel sizes to match
+        self.scale = max(1.0, self.winfo_fpixels("1i") / 96)
+        width = min(self.px(1100), int(self.winfo_screenwidth() * 0.92))
+        height = min(self.px(700), int(self.winfo_screenheight() * 0.85))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(self.px(760), width), min(self.px(480), height))
+        if sys.platform == "win32" and (width < self.px(1100) or height < self.px(700)):
+            self.state("zoomed")  # small screen: use all of it
         self.configure(bg=GRAY)
 
         family = pick_font(self)
@@ -518,13 +524,16 @@ class DriverCheckerApp(tk.Tk):
         self.after(100, self._poll)
         self.after(300, self.start_full_scan)
 
+    def px(self, n):
+        return int(n * self.scale)
+
     # ---- look ----
 
     def _style(self):
         s = ttk.Style(self)
         s.theme_use("clam")
         s.configure("Treeview", background=WHITE, fieldbackground=WHITE, foreground=BLACK,
-                    font=self.font, rowheight=22, borderwidth=0)
+                    font=self.font, rowheight=self.px(22), borderwidth=0)
         s.map("Treeview", background=[("selected", NAVY)], foreground=[("selected", WHITE)])
         s.configure("Treeview.Heading", background=GRAY, foreground=BLACK, font=self.font_bold,
                     relief="raised", borderwidth=2, padding=(4, 3))
@@ -534,7 +543,7 @@ class DriverCheckerApp(tk.Tk):
                         arrowcolor=BLACK, bordercolor=BLACK, lightcolor=WHITE, darkcolor=DARK,
                         relief="raised", gripcount=0)
         s.configure("W31.Horizontal.TProgressbar", background=NAVY, troughcolor=WHITE,
-                    bordercolor=DARK, lightcolor=NAVY, darkcolor=NAVY, thickness=14)
+                    bordercolor=DARK, lightcolor=NAVY, darkcolor=NAVY, thickness=self.px(14))
 
     def _build_menu(self):
         opts = dict(bg=GRAY, fg=BLACK, activebackground=NAVY, activeforeground=WHITE,
@@ -582,29 +591,31 @@ class DriverCheckerApp(tk.Tk):
         self.install_btn = Win31Button(bar, text="2.  Install Checked", font=self.font_bold,
                                        command=self.start_install, state="disabled")
         self.install_btn.pack(side="left", padx=(8, 0))
-        tk.Frame(bar, bg=DARK, width=2, height=26).pack(side="left", padx=12)
+        tk.Frame(bar, bg=DARK, width=2, height=self.px(26)).pack(side="left", padx=12)
         self.all_btn = Win31Button(bar, text="Check All", font=self.font, command=self.check_all)
         self.all_btn.pack(side="left")
         self.none_btn = Win31Button(bar, text="Check None", font=self.font, command=self.check_none)
         self.none_btn.pack(side="left", padx=(6, 0))
 
-        self.devmgr_btn = Win31Button(bar, text="Device Manager", font=self.font,
+        # Second row: what to show, plus helper buttons
+        row2 = tk.Frame(self, bg=GRAY, padx=8)
+        row2.pack(fill="x")
+        tk.Label(row2, text="Show:", bg=GRAY, fg=BLACK, font=self.font).pack(side="left", padx=(0, 4))
+        for value, label in (("all", "Everything"), ("attention", "Needs attention")):
+            tk.Radiobutton(row2, text=label, value=value, variable=self.filter_var, command=self.refresh_list,
+                           bg=GRAY, activebackground=GRAY, fg=BLACK, selectcolor=WHITE,
+                           font=self.font, highlightthickness=0).pack(side="left", padx=(0, 6))
+        self.devmgr_btn = Win31Button(row2, text="Device Manager", font=self.font,
                                       command=self.open_device_manager)
         self.devmgr_btn.pack(side="right")
-        self.gpu_btn = Win31Button(bar, text="Graphics Maker Site", font=self.font,
+        self.gpu_btn = Win31Button(row2, text="Graphics Maker Site", font=self.font,
                                    command=self.open_gpu_site, state="disabled")
         self.gpu_btn.pack(side="right", padx=(0, 6))
 
-        # Summary and filter
-        info = tk.Frame(self, bg=GRAY, padx=8)
-        info.pack(fill="x")
-        self.summary = tk.Label(info, text="Starting...", bg=GRAY, fg=BLACK, font=self.font_bold, anchor="w")
-        self.summary.pack(side="left")
-        for value, label in (("attention", "Needs attention"), ("all", "Everything")):
-            tk.Radiobutton(info, text=label, value=value, variable=self.filter_var, command=self.refresh_list,
-                           bg=GRAY, activebackground=GRAY, fg=BLACK, selectcolor=WHITE,
-                           font=self.font, highlightthickness=0).pack(side="right")
-        tk.Label(info, text="Show:", bg=GRAY, fg=BLACK, font=self.font).pack(side="right", padx=(0, 4))
+        # Summary line
+        self.summary = tk.Label(self, text="Starting...", bg=GRAY, fg=BLACK, font=self.font_bold,
+                                anchor="w", padx=8, pady=4)
+        self.summary.pack(fill="x")
 
         # Driver list in a sunken well
         well = tk.Frame(self, bg=WHITE, relief="sunken", bd=2)
@@ -615,8 +626,10 @@ class DriverCheckerApp(tk.Tk):
         widths = {"pick": 60, "status": 100, "device": 280, "class": 90, "version": 120, "date": 90, "update": 260}
         for col in self.COLUMNS:
             self.tree.heading(col, text=headings[col], anchor="w")
-            self.tree.column(col, width=widths[col], minwidth=40,
-                             stretch=col in ("device", "update"), anchor="center" if col == "pick" else "w")
+            self.tree.column(col, width=self.px(widths[col]), minwidth=self.px(40),
+                             stretch=False, anchor="center" if col == "pick" else "w")
+        self.col_weights = widths
+        self.tree.bind("<Configure>", self.fit_columns)
         self.tree.tag_configure("update", foreground=NAVY, font=self.font_bold)
         self.tree.tag_configure("problem", foreground=RED)
         self.tree.tag_configure("ok", foreground=BLACK)
@@ -633,7 +646,7 @@ class DriverCheckerApp(tk.Tk):
         # Details box
         box = tk.LabelFrame(self, text=" Details ", bg=GRAY, fg=BLACK, font=self.font_bold,
                             relief="groove", bd=2, padx=8, pady=4)
-        box.pack(fill="x", padx=8, pady=6)
+        box.pack(fill="x", padx=8, pady=6, side="bottom", before=well)
         self.details = tk.Label(box, text="Pick a device in the list to see more about it.",
                                 bg=GRAY, fg=BLACK, font=self.font, justify="left", anchor="nw", height=5)
         self.details.pack(fill="x")
@@ -641,13 +654,19 @@ class DriverCheckerApp(tk.Tk):
 
         # Status bar
         status = tk.Frame(self, bg=GRAY, padx=4, pady=4)
-        status.pack(fill="x", side="bottom")
+        status.pack(fill="x", side="bottom", before=box)
         self.status = tk.Label(status, text="Ready", bg=GRAY, fg=BLACK, font=self.font,
                                relief="sunken", bd=1, anchor="w", padx=6)
         self.status.pack(side="left", fill="x", expand=True)
         self.progress = ttk.Progressbar(status, style="W31.Horizontal.TProgressbar",
-                                        length=200, mode="determinate")
+                                        length=self.px(200), mode="determinate")
         self.progress.pack(side="right", padx=(6, 0))
+
+    def fit_columns(self, event):
+        """Shares the list's width between the columns so none spill off the edge."""
+        total = sum(self.col_weights.values())
+        for col, weight in self.col_weights.items():
+            self.tree.column(col, width=max(self.px(40), int(event.width * weight / total)))
 
     def _update_admin_label(self):
         if self.backend.is_admin():
