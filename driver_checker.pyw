@@ -32,7 +32,7 @@ import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from tkinter import messagebox, ttk
 
 APP_NAME = "Driver Checker"
@@ -247,7 +247,803 @@ def _as_list(value):
     return [value]
 
 
-class WindowsBackend:
+# --------------------------------------------------------------------------
+# Startup programs: finds what starts with Windows, including the places
+# Task Manager doesn't show (scheduled tasks and background services)
+# --------------------------------------------------------------------------
+
+STARTUP_SCRIPT = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$extraServices = @(__SERVICES__)
+$items = New-Object System.Collections.ArrayList
+
+function Get-ExePath([string]$cmd) {
+  if ([string]::IsNullOrWhiteSpace($cmd)) { return $null }
+  $c = [Environment]::ExpandEnvironmentVariables($cmd.Trim())
+  $p = $null
+  if ($c.StartsWith('"')) {
+    $end = $c.IndexOf('"', 1)
+    if ($end -gt 1) { $p = $c.Substring(1, $end - 1) } else { $p = $c.Trim('"') }
+  } elseif ($c -match '^(.+?\.(exe|com|bat|cmd|vbs|js|ps1|lnk|dll))(\s|,|$)') {
+    $p = $Matches[1]
+  } else {
+    $p = ($c -split '\s+')[0]
+  }
+  # For rundll32, the real program is the DLL it loads
+  if ($p -match '(?i)rundll32(\.exe)?$' -and $c -match '(?i)rundll32(\.exe)?"?\s+"?([^,"]+)') {
+    $p = $Matches[2].Trim()
+  }
+  if ($p -and -not [IO.Path]::IsPathRooted($p)) {
+    $found = Get-Command $p -CommandType Application | Select-Object -First 1
+    if ($found) { $p = $found.Source }
+  }
+  return $p
+}
+
+function Get-FileInfo([string]$path) {
+  $info = @{ Company = $null; Description = $null }
+  try {
+    if ($path -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+      $v = (Get-Item -LiteralPath $path).VersionInfo
+      $info.Company = $v.CompanyName
+      $info.Description = $v.FileDescription
+    }
+  } catch {}
+  return $info
+}
+
+# What's running now, and which programs have open internet connections
+$pidsByPath = @{}
+foreach ($proc in (Get-CimInstance Win32_Process)) {
+  if ($proc.ExecutablePath) {
+    $k = $proc.ExecutablePath.ToLower()
+    if (-not $pidsByPath.ContainsKey($k)) { $pidsByPath[$k] = @() }
+    $pidsByPath[$k] += [int]$proc.ProcessId
+  }
+}
+$conns = @{}
+foreach ($c in (Get-NetTCPConnection -State Established)) {
+  if (@('127.0.0.1', '::1') -notcontains [string]$c.RemoteAddress) {
+    $id = [int]$c.OwningProcess
+    $conns[$id] = 1 + [int]$conns[$id]
+  }
+}
+
+function Add-StartupItem($fields) {
+  $path = $fields.Path
+  if (-not $fields.ContainsKey('Pids')) {
+    $pidList = @()
+    if ($path -and $pidsByPath.ContainsKey($path.ToLower())) { $pidList = $pidsByPath[$path.ToLower()] }
+    $fields.Pids = $pidList
+  }
+  $n = 0
+  foreach ($i in $fields.Pids) { if ($i) { $n += [int]$conns[[int]$i] } }
+  $fields.Running = (@($fields.Pids | Where-Object { $_ }).Count -gt 0)
+  $fields.Connections = $n
+  $fields.Missing = [bool]($path -and [IO.Path]::IsPathRooted($path) -and -not (Test-Path -LiteralPath $path))
+  if (-not $fields.ContainsKey('Publisher')) {
+    $info = Get-FileInfo $path
+    $fields.Publisher = $info.Company
+    $fields.Description = $info.Description
+  }
+  [void]$items.Add([pscustomobject]$fields)
+}
+
+# 1. Registry Run entries (Task Manager shows these)
+$approvedRoot = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved'
+$runKeys = @(
+  @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; Approved = "HKCU:\$approvedRoot\Run"; Source = 'Registry, your account' },
+  @{ Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'; Approved = "HKLM:\$approvedRoot\Run"; Source = 'Registry, all users' },
+  @{ Path = 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'; Approved = "HKLM:\$approvedRoot\Run32"; Source = 'Registry, all users (32-bit)' }
+)
+foreach ($rk in $runKeys) {
+  $key = Get-Item -LiteralPath $rk.Path
+  if (-not $key) { continue }
+  $approved = Get-Item -LiteralPath $rk.Approved
+  foreach ($name in $key.GetValueNames()) {
+    if (-not $name) { continue }
+    $cmd = [string]$key.GetValue($name)
+    $state = $null
+    if ($approved) { $state = $approved.GetValue($name) }
+    $off = ($state -is [byte[]]) -and ($state.Length -gt 0) -and (($state[0] % 2) -eq 1)
+    Add-StartupItem @{ Kind = 'Sign-in app'; Source = $rk.Source; Name = $name; Command = $cmd; Path = (Get-ExePath $cmd)
+                Enabled = (-not $off); ApprovedKey = $rk.Approved; ValueName = $name; When = @('At sign-in') }
+  }
+}
+
+# 2. Startup folders (Task Manager shows these)
+$shell = New-Object -ComObject WScript.Shell
+$folders = @(
+  @{ Path = [Environment]::GetFolderPath('Startup'); Approved = "HKCU:\$approvedRoot\StartupFolder"; Source = 'Startup folder, your account' },
+  @{ Path = [Environment]::GetFolderPath('CommonStartup'); Approved = "HKLM:\$approvedRoot\StartupFolder"; Source = 'Startup folder, all users' }
+)
+foreach ($f in $folders) {
+  if (-not $f.Path) { continue }
+  $approved = Get-Item -LiteralPath $f.Approved
+  foreach ($file in (Get-ChildItem -LiteralPath $f.Path -File)) {
+    if ($file.Name -eq 'desktop.ini') { continue }
+    $cmd = '"' + $file.FullName + '"'
+    if ($file.Extension -eq '.lnk') {
+      $lnk = $shell.CreateShortcut($file.FullName)
+      if ($lnk.TargetPath) { $cmd = ('"' + $lnk.TargetPath + '" ' + $lnk.Arguments).Trim() }
+    }
+    $state = $null
+    if ($approved) { $state = $approved.GetValue($file.Name) }
+    $off = ($state -is [byte[]]) -and ($state.Length -gt 0) -and (($state[0] % 2) -eq 1)
+    Add-StartupItem @{ Kind = 'Sign-in app'; Source = $f.Source; Name = $file.BaseName; Command = $cmd; Path = (Get-ExePath $cmd)
+                Enabled = (-not $off); ApprovedKey = $f.Approved; ValueName = $file.Name; When = @('At sign-in') }
+  }
+}
+
+# 3. Scheduled tasks (Task Manager doesn't show these)
+foreach ($t in (Get-ScheduledTask)) {
+  if ($t.TaskPath -like '\Microsoft\*') { continue }
+  $when = @()
+  foreach ($tr in $t.Triggers) {
+    if (-not $tr) { continue }
+    switch ($tr.CimClass.CimClassName) {
+      'MSFT_TaskLogonTrigger' { $when += 'At sign-in' }
+      'MSFT_TaskBootTrigger' { $when += 'At startup' }
+      'MSFT_TaskIdleTrigger' { $when += 'When idle' }
+      'MSFT_TaskSessionStateChangeTrigger' { $when += 'When you unlock' }
+      'MSFT_TaskEventTrigger' { $when += 'On a system event' }
+      'MSFT_TaskDailyTrigger' { $when += 'Daily' }
+      'MSFT_TaskWeeklyTrigger' { $when += 'Weekly' }
+      default { $when += 'On a schedule' }
+    }
+    if ($tr.Repetition -and $tr.Repetition.Interval) { $when += ('repeat:' + $tr.Repetition.Interval) }
+  }
+  $action = @($t.Actions | Where-Object { $_.Execute }) | Select-Object -First 1
+  $path = $null
+  $cmd = '(runs a built-in Windows action)'
+  if ($action) {
+    $exe = ([Environment]::ExpandEnvironmentVariables([string]$action.Execute)).Trim().Trim('"')
+    $cmd = ('"' + $exe + '" ' + $action.Arguments).Trim()
+    $path = Get-ExePath $cmd
+  }
+  Add-StartupItem @{ Kind = 'Scheduled task'; Source = 'Task Scheduler' + $t.TaskPath.TrimEnd('\'); Name = $t.TaskName
+              Command = $cmd; Path = $path; Enabled = ([string]$t.State -ne 'Disabled')
+              TaskPath = $t.TaskPath; TaskName = $t.TaskName; When = $when }
+}
+
+# 4. Background services from companies other than Microsoft (Task Manager doesn't show these)
+foreach ($s in (Get-CimInstance Win32_Service)) {
+  $listed = $extraServices -contains $s.Name
+  if ($s.StartMode -ne 'Auto' -and -not $listed) { continue }
+  $path = Get-ExePath $s.PathName
+  $info = Get-FileInfo $path
+  if (-not $listed) {
+    if ($info.Company -like '*Microsoft*') { continue }
+    if (-not $info.Company -and $path -and $path.ToLower().StartsWith($env:windir.ToLower())) { continue }
+  }
+  $delayed = (Get-ItemProperty -LiteralPath ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $s.Name)).DelayedAutostart -eq 1
+  $pidList = @()
+  if ($s.ProcessId) { $pidList = @([int]$s.ProcessId) }
+  $when = 'At startup'
+  if ($delayed) { $when = 'Soon after startup' }
+  Add-StartupItem @{ Kind = 'Service'; Source = 'Windows services'; Name = $s.DisplayName; Service = $s.Name
+              Command = $s.PathName; Path = $path; Enabled = ($s.StartMode -eq 'Auto'); Delayed = $delayed
+              Pids = $pidList; When = @($when); Publisher = $info.Company; Description = $info.Description }
+}
+
+ConvertTo-Json -InputObject @($items) -Depth 4 -Compress
+"""
+
+KIND_APP = "Sign-in app"
+KIND_TASK = "Scheduled task"
+KIND_SERVICE = "Service"
+
+ADVICE_KEEP = "Keep"
+ADVICE_OFF = "Safe to turn off"
+ADVICE_CHOICE = "Your choice"
+
+# Checked in order; the first match wins. Each rule: (advice, words to look for, reason).
+STARTUP_RULES = [
+    (ADVICE_KEEP, ["vanguard", "vgc.exe", "vgk", "easyanticheat", "easy anti-cheat", "battleye", "faceit",
+                   "anticheat", "anti-cheat", "punkbuster", "nprotect"],
+     "Anti-cheat. Games that use it won't start without it."),
+    (ADVICE_KEEP, ["securityhealth", "windows security", "defender", "malwarebytes", "norton", "bitdefender",
+                   "kaspersky", "eset nod", "ekrn", "egui.exe", "avast", "avg ", "sophos", "webroot", "trend micro", "mcafee", "antivirus"],
+     "Security software. It protects your PC."),
+    (ADVICE_KEEP, ["hp system event", "hp hotkey", "hotkey", "fn key", "hpkeyboard"],
+     "Makes your laptop's special keys (volume, brightness, Fn) work."),
+    (ADVICE_KEEP, ["nvdisplay.container", "nvidia display container", "amd external events", "igfxem", "igfxcui",
+                   "intel(r) graphics command", "atiesrxx", "atieclxx"],
+     "Runs your graphics card's control panel and display features."),
+    (ADVICE_OFF, ["steam", "epicgames", "epic games", "battle.net", "blizzard", "eadesktop", "ea app", "origin",
+                  "ubisoft", "upc.exe", "uplay", "galaxyclient", "gog galaxy", "riotclient", "riot client",
+                  "rockstar", "launcher"],
+     "Game launcher. It opens when you start a game; at startup it can download updates and use your network."),
+    (ADVICE_OFF, ["discord", "spotify", "teams", "skype", "zoom", "slack", "whatsapp", "telegram", "messenger",
+                  "ituneshelper", "itunes", "copilot", "cortana", "msedge"],
+     "Starts with Windows just to wait in the background. Open it when you need it."),
+    (ADVICE_OFF, ["adobe", "ccxprocess", "adobegcinvoker", "acrobat", "agsservice", "creative cloud"],
+     "Adobe background helper. Adobe apps still work when you open them."),
+    (ADVICE_OFF, ["hp support assistant", "hpsa", "touchpoint", "hp analytics", "hp insights", "hp jumpstart",
+                  "hp registration", "hp app helper", "hpcomm", "telemetry", "analytics", "diagtrack", "ccleaner",
+                  "jusched", "java"],
+     "Tracking, ads or a helper you don't need running all the time."),
+    (ADVICE_OFF, ["updat"],
+     "Only checks for updates. The program still updates itself when you open it."),
+    (ADVICE_CHOICE, ["onedrive", "dropbox", "googledrivefs", "google drive", "icloud", "box drive", "mega", "sync"],
+     "Cloud sync. It can upload and download in the background and use your network. "
+     "Turn it off if you don't need files to sync all the time."),
+    (ADVICE_CHOICE, ["razer", "synapse", "icue", "corsair", "lghub", "g hub", "steelseries", "armoury", "armory",
+                     "aura", "msi center", "dragon center", "omen", "nahimic", "alienware", "wallpaper",
+                     "rainmeter", "nzxt", "openrgb", "hyperx", "afterburner", "rtss", "rivatuner"],
+     "Needed for RGB lighting, macros, fan control or sound effects. Turn off if you don't use those."),
+    (ADVICE_CHOICE, ["nvidia app", "nvcontainer", "geforce experience", "nvidia share", "nvbackend",
+                     "radeon software", "amd software", "radeonsoftware", "cncmd"],
+     "Graphics app: overlay, recording and driver alerts. Turning it off doesn't slow your games or "
+     "change your driver."),
+    (ADVICE_KEEP, ["realtek", "rtkaud", "dolby", "dts", "waves", "synaptics", "elan", "etdctrl", "touchpad",
+                   "bluetooth", "igfx", "intel graphics", "intel(r) graphics", "nvdisplay", "display container",
+                   "amd external events", "thunderbolt", "dptf", "dynamic tuning", "iastor", "rapid storage", "smartsound",
+                   "conexant", "audio"],
+     "Runs your sound, touchpad, Bluetooth or graphics."),
+    (ADVICE_CHOICE, ["vpn", "nordvpn", "expressvpn", "proton", "tailscale", "wireguard"],
+     "VPN. Keep it if you want it connected every time you sign in."),
+    (ADVICE_CHOICE, ["hp smart", "printer", "scan", "epson", "canon", "brother"],
+     "Printer helper. Printing usually works without it."),
+]
+
+
+def startup_advice(item):
+    if item.get("Missing"):
+        return ADVICE_OFF, "Its program no longer exists, so it does nothing except slow down sign-in."
+    text = " ".join(str(item.get(k) or "") for k in ("Name", "Command", "Publisher", "Description", "TaskName", "Service"))
+    text = text.lower()
+    for advice, words, reason in STARTUP_RULES:
+        if any(w in text for w in words):
+            return advice, reason
+    if "microsoft" in (item.get("Publisher") or "").lower():
+        return ADVICE_KEEP, "Part of Windows or another Microsoft program."
+    return ADVICE_CHOICE, "Not on the known list. Right-click and pick 'Search online' if you're not sure what it is."
+
+
+def when_text(when):
+    words = []
+    for w in _as_list(when):
+        w = str(w)
+        if w.startswith("repeat:"):
+            m = re.match(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?)?", w[7:])
+            if m:
+                days, hours, mins = (int(x) if x else 0 for x in m.groups())
+                if days:
+                    w = "Every day" if days == 1 else f"Every {days} days"
+                elif hours:
+                    w = "Every hour" if hours == 1 else f"Every {hours} hours"
+                elif mins:
+                    w = f"Every {mins} min"
+                else:
+                    continue
+        if w not in words:
+            words.append(w)
+    # "Every hour" says more than "Daily" when both appear
+    if any(x.startswith("Every") for x in words):
+        words = [x for x in words if x not in ("Daily", "On a schedule")]
+    return ", ".join(words) or "On a schedule"
+
+
+def ps_quote(text):
+    return "'" + str(text).replace("'", "''") + "'"
+
+
+def startup_needs_admin(item):
+    return item.get("Kind") in (KIND_TASK, KIND_SERVICE) or str(item.get("ApprovedKey") or "").startswith("HKLM")
+
+
+def startup_changes_file():
+    folder = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "DriverChecker")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "startup_changes.json")
+
+
+def load_startup_changes():
+    try:
+        with open(startup_changes_file(), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"services": {}}
+
+
+def save_startup_changes(data):
+    with open(startup_changes_file(), "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+class StartupMixin:
+    """Startup program actions for the real Windows backend."""
+
+    def list_startup(self):
+        services = load_startup_changes().get("services", {})
+        names = ",".join(ps_quote(n) for n in services) or "''"
+        items = self.run(STARTUP_SCRIPT.replace("__SERVICES__", names))
+        for item in items:
+            item["Pids"] = [p for p in _as_list(item.get("Pids")) if p]
+        return items
+
+    def set_startup(self, item, enabled):
+        kind = item.get("Kind")
+        if kind == KIND_APP:
+            flag = 2 if enabled else 3
+            key = ps_quote(item["ApprovedKey"])
+            self.run(f"""
+$k = {key}
+if (-not (Test-Path -LiteralPath $k)) {{ New-Item -Path $k -Force | Out-Null }}
+New-ItemProperty -LiteralPath $k -Name {ps_quote(item['ValueName'])} -PropertyType Binary -Value ([byte[]]({flag},0,0,0,0,0,0,0,0,0,0,0)) -Force | Out-Null
+""")
+        elif kind == KIND_TASK:
+            verb = "Enable" if enabled else "Disable"
+            self.run(f"{verb}-ScheduledTask -TaskPath {ps_quote(item['TaskPath'])} "
+                     f"-TaskName {ps_quote(item['TaskName'])} | Out-Null")
+        elif kind == KIND_SERVICE:
+            changes = load_startup_changes()
+            services = changes.setdefault("services", {})
+            name = item["Service"]
+            if enabled:
+                mode = services.get(name, "delayed-auto" if item.get("Delayed") else "auto")
+            else:
+                services.setdefault(name, "delayed-auto" if item.get("Delayed") else "auto")
+                mode = "demand"  # starts only when something needs it
+            result = subprocess.run(["sc.exe", "config", name, "start=", mode], capture_output=True,
+                                    text=True, errors="replace", creationflags=NO_WINDOW)
+            if result.returncode != 0:
+                raise RuntimeError(f"Windows refused to change {item.get('Name')} (error {result.returncode}).")
+            if enabled:
+                services.pop(name, None)
+            save_startup_changes(changes)
+
+    def end_startup(self, item):
+        if item.get("Kind") == KIND_SERVICE:
+            self.run(f"Stop-Service -Name {ps_quote(item['Service'])} -Force")
+        elif item.get("Pids"):
+            self.run("Stop-Process -Id " + ",".join(str(int(p)) for p in item["Pids"]) + " -Force")
+
+    def open_location(self, path):
+        subprocess.Popen(f'explorer /select,"{path}"')
+
+
+class DemoStartupMixin:
+    def list_startup(self):
+        time.sleep(1.0)
+        if not hasattr(self, "startup_state"):
+            def item(kind, name, publisher, cmd, when, running=False, conns=0, missing=False, **extra):
+                return {"Kind": kind, "Name": name, "Publisher": publisher, "Command": cmd,
+                        "Path": cmd.split('"')[1] if cmd.startswith('"') else cmd, "When": when,
+                        "Enabled": True, "Running": running, "Connections": conns, "Missing": missing,
+                        "Pids": [1000 + len(name)] if running else [], "Source": extra.pop("Source", "Registry, your account"),
+                        **extra}
+            self.startup_state = [
+                item(KIND_APP, "Steam", "Valve Corporation", '"C:\\Program Files (x86)\\Steam\\steam.exe" -silent', ["At sign-in"], True, 6),
+                item(KIND_APP, "Discord", "Discord Inc.", '"C:\\Users\\you\\AppData\\Local\\Discord\\Update.exe" --processStart Discord.exe', ["At sign-in"], True, 4),
+                item(KIND_APP, "OneDrive", "Microsoft Corporation", '"C:\\Program Files\\Microsoft OneDrive\\OneDrive.exe" /background', ["At sign-in"], True, 3),
+                item(KIND_APP, "EpicGamesLauncher", "Epic Games, Inc.", '"C:\\Program Files (x86)\\Epic Games\\Launcher\\EpicGamesLauncher.exe" -silent', ["At sign-in"], True, 2),
+                item(KIND_APP, "SecurityHealth", "Microsoft Corporation", '"C:\\Windows\\System32\\SecurityHealthSystray.exe"', ["At sign-in"], True, 0, Source="Registry, all users"),
+                item(KIND_APP, "RtkAudUService", "Realtek Semiconductor", '"C:\\Windows\\System32\\RtkAudUService64.exe" -background', ["At sign-in"], True, 0, Source="Registry, all users"),
+                item(KIND_APP, "OldToolbar", None, '"C:\\Program Files\\OldToolbar\\toolbar.exe"', ["At sign-in"], missing=True),
+                item(KIND_TASK, "GoogleUpdaterTaskSystem", "Google LLC", '"C:\\Program Files (x86)\\Google\\GoogleUpdater\\updater.exe" --wake', ["At sign-in", "repeat:PT1H"], TaskPath="\\", TaskName="GoogleUpdaterTaskSystem", Source="Task Scheduler"),
+                item(KIND_TASK, "HP Support Assistant Quick Start", "HP Inc.", '"C:\\Program Files (x86)\\HP\\HP Support Framework\\HPSF.exe" /quickstart', ["At sign-in"], TaskPath="\\HP\\", TaskName="HP Support Assistant Quick Start", Source="Task Scheduler\\HP"),
+                item(KIND_TASK, "AdobeGCInvoker-1.0", "Adobe Inc.", '"C:\\Program Files (x86)\\Common Files\\Adobe\\AdobeGCClient\\AGCInvokerUtility.exe"', ["Daily"], TaskPath="\\", TaskName="AdobeGCInvoker-1.0", Source="Task Scheduler"),
+                item(KIND_SERVICE, "HP Analytics service", "HP Inc.", '"C:\\Windows\\System32\\DriverStore\\FileRepository\\hpanalyticscomp.inf\\x64\\TouchpointAnalyticsClientService.exe"', ["At startup"], True, 2, Service="HpTouchpointAnalyticsService", Source="Windows services"),
+                item(KIND_SERVICE, "Razer Synapse Service", "Razer Inc.", '"C:\\Program Files (x86)\\Razer\\Synapse3\\Service\\Razer Synapse Service.exe"', ["Soon after startup"], True, 1, Service="Razer Synapse Service", Source="Windows services"),
+                item(KIND_SERVICE, "NVIDIA Display Container LS", "NVIDIA Corporation", '"C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf\\Display.NvContainer\\NVDisplay.Container.exe"', ["At startup"], True, 0, Service="NVDisplay.ContainerLocalSystem", Source="Windows services"),
+                item(KIND_SERVICE, "Riot Vanguard", "Riot Games, Inc.", '"C:\\Program Files\\Riot Vanguard\\vgc.exe"', ["At startup"], True, 1, Service="vgc", Source="Windows services"),
+            ]
+        return [dict(i) for i in self.startup_state]
+
+    def _find(self, item):
+        return next(i for i in self.startup_state if i["Name"] == item["Name"])
+
+    def set_startup(self, item, enabled):
+        time.sleep(0.2)
+        self._find(item)["Enabled"] = enabled
+
+    def end_startup(self, item):
+        time.sleep(0.2)
+        found = self._find(item)
+        found.update(Running=False, Connections=0, Pids=[])
+
+    def open_location(self, path):
+        messagebox.showinfo(APP_NAME, f"Demo mode: this would show\n{path}")
+
+
+class StartupWindow(tk.Toplevel):
+    COLUMNS = ("state", "name", "publisher", "kind", "when", "running", "advice")
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.backend = app.backend
+        self.items = []
+        self.busy = False
+        self.title("Startup Programs" + (" (demo)" if self.backend.demo else ""))
+        self.configure(bg=GRAY)
+        width = min(app.px(1100), int(self.winfo_screenwidth() * 0.92))
+        height = min(app.px(680), int(self.winfo_screenheight() * 0.85))
+        self.geometry(f"{width}x{height}")
+        self.minsize(min(app.px(760), width), min(app.px(460), height))
+        self.filter_var = tk.StringVar(value="all")
+        self._build()
+        self.after(200, self.scan)
+
+    def _build(self):
+        app = self.app
+        band = tk.Frame(self, bg=NAVY)
+        band.pack(fill="x")
+        tk.Label(band, text="Startup Programs", bg=NAVY, fg=WHITE, font=app.font_title, padx=10, pady=6).pack(side="left")
+        tk.Label(band, text="Everything that starts with Windows, including what Task Manager doesn't show.",
+                 bg=NAVY, fg=WHITE, font=app.font, padx=10).pack(side="left")
+
+        bar = tk.Frame(self, bg=GRAY, padx=8, pady=8)
+        bar.pack(fill="x")
+        self.off_btn = Win31Button(bar, text="Turn Off", font=app.font_bold, command=lambda: self.change_selected(False))
+        self.off_btn.pack(side="left")
+        self.on_btn = Win31Button(bar, text="Turn On", font=app.font_bold, command=lambda: self.change_selected(True))
+        self.on_btn.pack(side="left", padx=(6, 0))
+        tk.Frame(bar, bg=DARK, width=2, height=app.px(26)).pack(side="left", padx=12)
+        self.suggest_btn = Win31Button(bar, text="Turn Off All Suggested", font=app.font_bold, command=self.turn_off_suggested)
+        self.suggest_btn.pack(side="left")
+        self.end_btn = Win31Button(bar, text="End It Now", font=app.font, command=self.end_selected)
+        self.end_btn.pack(side="left", padx=(6, 0))
+        self.rescan_btn = Win31Button(bar, text="Rescan", font=app.font, command=self.scan)
+        self.rescan_btn.pack(side="right")
+
+        row2 = tk.Frame(self, bg=GRAY, padx=8)
+        row2.pack(fill="x")
+        tk.Label(row2, text="Show:", bg=GRAY, fg=BLACK, font=app.font).pack(side="left", padx=(0, 4))
+        for value, label in (("all", "Everything"), ("suggested", "Suggested to turn off"),
+                             ("running", "Running now"), ("online", "Using the internet now")):
+            tk.Radiobutton(row2, text=label, value=value, variable=self.filter_var, command=self.refresh,
+                           bg=GRAY, activebackground=GRAY, fg=BLACK, selectcolor=WHITE,
+                           font=app.font, highlightthickness=0).pack(side="left", padx=(0, 6))
+
+        self.summary = tk.Label(self, text="Looking...", bg=GRAY, fg=BLACK, font=app.font_bold,
+                                anchor="w", padx=8, pady=4)
+        self.summary.pack(fill="x")
+
+        well = tk.Frame(self, bg=WHITE, relief="sunken", bd=2)
+        well.pack(fill="both", expand=True, padx=8, pady=(6, 0))
+        self.tree = ttk.Treeview(well, columns=self.COLUMNS, show="headings", selectmode="extended")
+        headings = {"state": "Starts", "name": "Name", "publisher": "Publisher", "kind": "Type",
+                    "when": "When", "running": "Running Now", "advice": "Suggestion"}
+        self.weights = {"state": 55, "name": 230, "publisher": 160, "kind": 105, "when": 140, "running": 125, "advice": 120}
+        for col in self.COLUMNS:
+            self.tree.heading(col, text=headings[col], anchor="w")
+            self.tree.column(col, width=app.px(self.weights[col]), minwidth=app.px(40), stretch=False,
+                             anchor="center" if col == "state" else "w")
+        self.tree.tag_configure("suggest", foreground=NAVY, font=app.font_bold)
+        self.tree.tag_configure("off", foreground=DARK)
+        self.tree.tag_configure("normal", foreground=BLACK)
+        vsb = ttk.Scrollbar(well, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<Configure>", self.fit_columns)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.show_details())
+        self.tree.bind("<Button-3>", self.show_menu)
+        self.tree.bind("<Shift-F10>", self.show_menu)
+        self.tree.bind("<Double-1>", lambda e: self.toggle_selected())
+
+        status = tk.Frame(self, bg=GRAY, padx=4, pady=4)
+        status.pack(fill="x", side="bottom", before=well)
+        self.status = tk.Label(status, text="Ready", bg=GRAY, fg=BLACK, font=app.font,
+                               relief="sunken", bd=1, anchor="w", padx=6)
+        self.status.pack(side="left", fill="x", expand=True)
+        self.progress = ttk.Progressbar(status, style="W31.Horizontal.TProgressbar", length=app.px(160), mode="indeterminate")
+        self.progress.pack(side="right", padx=(6, 0))
+
+        box = tk.LabelFrame(self, text=" Details ", bg=GRAY, fg=BLACK, font=app.font_bold,
+                            relief="groove", bd=2, padx=8, pady=4)
+        box.pack(fill="x", padx=8, pady=6, side="bottom", before=well)
+        self.details = tk.Label(box, text="Pick an item to see what it is. Changes take effect the next time you sign in; "
+                                "'End It Now' closes a program right away.", bg=GRAY, fg=BLACK, font=app.font,
+                                justify="left", anchor="nw", height=5)
+        self.details.pack(fill="x")
+        self.details.bind("<Configure>", lambda e: self.details.config(wraplength=e.width - 10))
+
+    def fit_columns(self, event):
+        total = sum(self.weights.values())
+        for col, weight in self.weights.items():
+            self.tree.column(col, width=max(self.app.px(40), int(event.width * weight / total)))
+
+    # ---- background work ----
+
+    def run_task(self, work, done, text):
+        self.set_busy(True, text)
+
+        def worker():
+            try:
+                result, error = work(), None
+            except Exception as exc:
+                result, error = None, exc
+            self.app.events.put(lambda: self._finish(done, result, error))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish(self, done, result, error):
+        if not self.winfo_exists():
+            return
+        self.set_busy(False)
+        done(result, error)
+
+    def set_busy(self, busy, text=None):
+        self.busy = busy
+        for b in (self.off_btn, self.on_btn, self.suggest_btn, self.end_btn, self.rescan_btn):
+            b.config(state="disabled" if busy else "normal")
+        self.config(cursor="watch" if busy else "")
+        if busy:
+            self.progress.config(mode="indeterminate")
+            self.progress.start(12)
+        else:
+            self.progress.stop()
+            self.progress.config(mode="determinate", value=0)
+        if text:
+            self.status.config(text=text)
+
+    def ensure_admin(self, items):
+        if not any(startup_needs_admin(i) for i in items) or self.backend.is_admin():
+            return True
+        if messagebox.askyesno("Startup Programs", "Changing services, scheduled tasks and programs that start "
+                               "for all users needs administrator rights.\n\nRestart Driver Checker as administrator?",
+                               parent=self):
+            if self.backend.relaunch_as_admin():
+                self.app.destroy()
+        return False
+
+    # ---- scanning ----
+
+    def scan(self):
+        if self.busy:
+            return
+
+        def done(items, error):
+            if error:
+                self.status.config(text="Scan stopped.")
+                messagebox.showerror("Startup Programs", str(error), parent=self)
+                return
+            for item in items:
+                item["Advice"], item["Reason"] = startup_advice(item)
+            self.items = items
+            self.refresh()
+            self.status.config(text="Done. Bold blue items are safe to turn off. "
+                                    "Changes take effect the next time you sign in.")
+
+        self.run_task(self.backend.list_startup, done,
+                      "Looking at sign-in apps, startup folders, scheduled tasks and services...")
+
+    # ---- list ----
+
+    def visible(self, item):
+        f = self.filter_var.get()
+        if f == "suggested":
+            return item["Enabled"] and item["Advice"] == ADVICE_OFF
+        if f == "running":
+            return item.get("Running")
+        if f == "online":
+            return (item.get("Connections") or 0) > 0
+        return True
+
+    def refresh(self):
+        selected = set(self.tree.selection())
+        self.tree.delete(*self.tree.get_children())
+        order = {ADVICE_OFF: 0, ADVICE_CHOICE: 1, ADVICE_KEEP: 2}
+
+        def sort_key(pair):
+            item = pair[1]
+            return (not item["Enabled"], order.get(item["Advice"], 3), -(item.get("Connections") or 0),
+                    (item.get("Name") or "").lower())
+
+        for i, item in sorted(enumerate(self.items), key=sort_key):
+            if not self.visible(item):
+                continue
+            conns = item.get("Connections") or 0
+            running = f"Online ({conns} link{'s' if conns > 1 else ''})" if conns else ("Running" if item.get("Running") else "")
+            if not item["Enabled"]:
+                tag = "off"
+            elif item["Advice"] == ADVICE_OFF:
+                tag = "suggest"
+            else:
+                tag = "normal"
+            self.tree.insert("", "end", iid=str(i), tags=(tag,), values=(
+                "On" if item["Enabled"] else "Off", item.get("Name") or "-", item.get("Publisher") or "Unknown",
+                item.get("Kind"), when_text(item.get("When")), running, item["Advice"]))
+        for iid in selected:
+            if self.tree.exists(iid):
+                self.tree.selection_add(iid)
+
+        on = [i for i in self.items if i["Enabled"]]
+        suggested = [i for i in on if i["Advice"] == ADVICE_OFF]
+        online = [i for i in self.items if (i.get("Connections") or 0) > 0]
+        hidden = [i for i in self.items if i.get("Kind") in (KIND_TASK, KIND_SERVICE)]
+        self.summary.config(text=f"{len(self.items)} startup items   |   {len(on)} turned on   |   "
+                                 f"{len(suggested)} suggested to turn off   |   {len(online)} using the internet now   |   "
+                                 f"{len(hidden)} that Task Manager doesn't show")
+        self.suggest_btn.config(state="normal" if suggested and not self.busy else "disabled")
+
+    def selected_items(self):
+        return [self.items[int(iid)] for iid in self.tree.selection()]
+
+    def show_details(self):
+        items = self.selected_items()
+        if not items:
+            return
+        item = items[0]
+        lines = [f"{item.get('Name')}  -  {item.get('Publisher') or 'unknown publisher'}"
+                 + (f"  ({item['Description']})" if item.get("Description") else "")]
+        where = item.get("Source") or ""
+        if item.get("Kind") == KIND_TASK:
+            where += "  (Task Manager doesn't show this)"
+        elif item.get("Kind") == KIND_SERVICE:
+            where += f"  (service name: {item.get('Service')}; Task Manager doesn't show this)"
+        lines.append(f"Starts from: {where}")
+        lines.append(f"Runs: {item.get('Command') or '-'}")
+        conns = item.get("Connections") or 0
+        if conns:
+            lines.append(f"Running now with {conns} open internet connection(s). This can use bandwidth during games.")
+        elif item.get("Running"):
+            lines.append("Running now, but not using the internet at the moment.")
+        lines.append(f"{item['Advice']}: {item['Reason']}")
+        if item.get("Kind") == KIND_SERVICE:
+            lines.append("Turning off a service sets it to start only when needed. Turning it on restores how it was.")
+        if len(items) > 1:
+            lines.append(f"({len(items)} items picked)")
+        self.details.config(text="\n".join(lines))
+
+    # ---- actions ----
+
+    def change(self, items, enabled, then=None):
+        items = [i for i in items if i["Enabled"] != enabled]
+        if not items or self.busy or not self.ensure_admin(items):
+            return
+
+        def work():
+            problems = []
+            for item in items:
+                try:
+                    self.backend.set_startup(item, enabled)
+                    item["Enabled"] = enabled
+                except Exception as error:
+                    problems.append(f"{item.get('Name')}: {error}")
+            return problems
+
+        def done(problems, error):
+            self.refresh()
+            if error or problems:
+                messagebox.showwarning("Startup Programs", "Some items didn't change:\n\n"
+                                       + "\n".join(problems or [str(error)]), parent=self)
+            word = "on" if enabled else "off"
+            self.status.config(text=f"Turned {word} {len(items) - len(problems or [])} item(s). "
+                                    "This takes effect the next time you sign in.")
+            if then:
+                then()
+
+        self.run_task(work, done, "Turning on..." if enabled else "Turning off...")
+
+    def change_selected(self, enabled):
+        items = self.selected_items()
+        if not items:
+            messagebox.showinfo("Startup Programs", "Pick one or more items in the list first.", parent=self)
+            return
+        keep = [i for i in items if not enabled and i["Advice"] == ADVICE_KEEP and i["Enabled"]]
+        if keep and not messagebox.askyesno("Startup Programs", "These are marked Keep:\n\n"
+                                            + "\n".join(f"  -  {i['Name']}: {i['Reason']}" for i in keep)
+                                            + "\n\nTurn them off anyway?", parent=self):
+            return
+        self.change(items, enabled, then=(lambda: self.offer_end(items)) if not enabled else None)
+
+    def toggle_selected(self):
+        items = self.selected_items()
+        if items:
+            self.change_selected(not items[0]["Enabled"])
+
+    def turn_off_suggested(self):
+        items = [i for i in self.items if i["Enabled"] and i["Advice"] == ADVICE_OFF]
+        if not items:
+            return
+        names = "\n".join(f"  -  {i['Name']}" for i in items[:15])
+        if len(items) > 15:
+            names += f"\n  ...and {len(items) - 15} more"
+        if messagebox.askyesno("Startup Programs", f"Turn off {len(items)} item(s) that don't need to start "
+                               f"with Windows?\n\n{names}\n\nYou can turn any of them back on later.", parent=self):
+            self.change(items, False, then=lambda: self.offer_end(items))
+
+    def offer_end(self, items):
+        running = [i for i in items if not i["Enabled"] and i.get("Running")]
+        if running and messagebox.askyesno("Startup Programs", f"{len(running)} of these are running right now. "
+                                           "Close them now too? This frees up your network and memory right away.",
+                                           parent=self):
+            self.end(running)
+
+    def end_selected(self):
+        items = [i for i in self.selected_items() if i.get("Running")]
+        if not items:
+            messagebox.showinfo("Startup Programs", "Pick something that's running now.", parent=self)
+            return
+        keep = [i for i in items if i["Advice"] == ADVICE_KEEP]
+        if keep and not messagebox.askyesno("Startup Programs", "These are marked Keep:\n\n"
+                                            + "\n".join(f"  -  {i['Name']}" for i in keep)
+                                            + "\n\nClose them anyway?", parent=self):
+            return
+        self.end(items)
+
+    def end(self, items):
+        if self.busy or not self.ensure_admin([i for i in items if i.get("Kind") == KIND_SERVICE]):
+            return
+
+        def work():
+            problems = []
+            for item in items:
+                try:
+                    self.backend.end_startup(item)
+                    item.update(Running=False, Connections=0)
+                except Exception as error:
+                    problems.append(f"{item.get('Name')}: {error}")
+            return problems
+
+        def done(problems, error):
+            self.refresh()
+            if error or problems:
+                messagebox.showwarning("Startup Programs", "Some programs didn't close:\n\n"
+                                       + "\n".join(problems or [str(error)]), parent=self)
+            self.status.config(text=f"Closed {len(items) - len(problems or [])} program(s).")
+
+        self.run_task(work, done, "Closing...")
+
+    def show_menu(self, event):
+        if event.type == tk.EventType.ButtonPress:
+            row = self.tree.identify_row(event.y)
+            x, y = event.x_root, event.y_root
+            if row and row not in self.tree.selection():
+                self.tree.selection_set(row)
+        else:
+            sel = self.tree.selection()
+            row = sel[0] if sel else ""
+            bbox = self.tree.bbox(row) if row else None
+            x = self.tree.winfo_rootx() + (bbox[0] + 40 if bbox else 40)
+            y = self.tree.winfo_rooty() + (bbox[1] + bbox[3] if bbox else 40)
+        if not row:
+            return
+        item = self.items[int(row)]
+        state = "disabled" if self.busy else "normal"
+        app = self.app
+        menu = tk.Menu(self, tearoff=0, bg=GRAY, fg=BLACK, activebackground=NAVY, activeforeground=WHITE,
+                       disabledforeground=DARK, font=app.font, relief="raised", bd=2)
+        if item["Enabled"]:
+            menu.add_command(label="Turn off at startup", font=app.font_bold, state=state,
+                             command=lambda: self.change_selected(False))
+        else:
+            menu.add_command(label="Turn on at startup", font=app.font_bold, state=state,
+                             command=lambda: self.change_selected(True))
+        menu.add_command(label="End it now", state=state if item.get("Running") else "disabled",
+                         command=self.end_selected)
+        menu.add_separator()
+        menu.add_command(label="Open file location", state="normal" if item.get("Path") and not item.get("Missing") else "disabled",
+                         command=lambda: self.backend.open_location(item["Path"]))
+        menu.add_command(label="Search online", command=lambda: self.search_online(item))
+        menu.add_command(label="Copy command", command=lambda: self.copy(item.get("Command") or ""))
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def search_online(self, item):
+        exe = os.path.basename(str(item.get("Path") or "").replace("\\", "/"))
+        query = f"what is {item.get('Name')} {exe} startup".strip()
+        url = "https://www.bing.com/search?q=" + quote(query)
+        if self.backend.demo:
+            messagebox.showinfo("Startup Programs", f"Demo mode: this would open\n{url}", parent=self)
+        else:
+            webbrowser.open(url)
+
+    def copy(self, text):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.status.config(text="Copied.")
+
+
+class WindowsBackend(StartupMixin):
     demo = False
 
     def run(self, script):
@@ -410,7 +1206,7 @@ class WindowsBackend:
 # Demo backend: fake data so you can try the window on any computer
 # --------------------------------------------------------------------------
 
-class DemoBackend:
+class DemoBackend(DemoStartupMixin):
     demo = True
 
     def __init__(self):
@@ -790,6 +1586,7 @@ class DriverCheckerApp(tk.Tk):
         self.checked = False
         self.selected_updates = set()
         self.gpu_results = {}
+        self.startup_win = None
         self.busy = False
         self.events = queue.Queue()
 
@@ -848,6 +1645,7 @@ class DriverCheckerApp(tk.Tk):
         file_menu.add_command(label="Scan for Updates", command=self.start_full_scan, accelerator="F5")
         file_menu.add_command(label="Install Checked Updates", command=self.start_install)
         file_menu.add_separator()
+        file_menu.add_command(label="Startup Programs", command=self.open_startup)
         file_menu.add_command(label="Open Device Manager", command=self.open_device_manager)
         file_menu.add_separator()
         file_menu.add_command(label="Exit", command=self.destroy)
@@ -903,6 +1701,9 @@ class DriverCheckerApp(tk.Tk):
         self.devmgr_btn = Win31Button(row2, text="Device Manager", font=self.font,
                                       command=self.open_device_manager)
         self.devmgr_btn.pack(side="right")
+        self.startup_btn = Win31Button(row2, text="Startup Programs", font=self.font_bold,
+                                       command=self.open_startup)
+        self.startup_btn.pack(side="right", padx=(0, 6))
         self.gpu_btn = Win31Button(row2, text="Install Graphics Driver", font=self.font,
                                    command=self.check_graphics_now, state="disabled")
         self.gpu_btn.pack(side="right", padx=(0, 6))
@@ -1542,6 +2343,13 @@ class DriverCheckerApp(tk.Tk):
     def open_device_manager(self):
         self.backend.open_device_manager()
 
+    def open_startup(self):
+        if self.startup_win is not None and self.startup_win.winfo_exists():
+            self.startup_win.deiconify()
+            self.startup_win.lift()
+            return
+        self.startup_win = StartupWindow(self)
+
     def show_help(self):
         messagebox.showinfo("How It Works", (
             "1. Scan for Updates reads every driver on this PC, then asks Windows Update "
@@ -1550,6 +2358,9 @@ class DriverCheckerApp(tk.Tk):
             "3. Install Checked makes a restore point, then downloads and installs each update.\n\n"
             "Right-click any device to install just its update, reinstall a broken device, "
             "or open it in Device Manager.\n\n"
+            "Startup Programs shows everything that starts with Windows, including scheduled tasks "
+            "and background services that Task Manager doesn't show, and what's using the internet "
+            "right now. Turn off what you don't need to free up your network for games.\n\n"
             "Status meanings:\n"
             "  Update ready - Windows Update has a newer driver for this device\n"
             "  Maker update - NVIDIA, AMD or Intel has a newer graphics driver\n"

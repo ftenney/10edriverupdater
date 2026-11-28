@@ -21,6 +21,35 @@ A small, free driver updater for Windows with a Windows 3.11-style window. No ad
 4. Runs NVIDIA's installer silently (`-s -noreboot`). Your NVIDIA settings stay as they are.
 5. Reads the driver version again to confirm the install, deletes the installer, and offers to restart.
 
+7. **Startup Programs** shows everything that starts with Windows and helps you turn off what you don't need. See below.
+
+## Startup Programs
+
+![Startup Programs](screenshot-startup.png)
+
+Background programs can use your network during games and cause lag or packet loss. Click **Startup Programs** to see everything that starts with Windows, from four places:
+
+| Where | Task Manager shows it? |
+|---|---|
+| Registry "Run" entries | Yes |
+| Startup folders | Yes |
+| Scheduled tasks that run at sign-in, at startup or every hour | **No** |
+| Background services from companies other than Microsoft | **No** |
+
+For each item it shows who made it, when it runs, whether it's running now, and whether it's **using the internet right now**. Each item gets a suggestion:
+
+- **Keep:** security software, anti-cheat, sound, touchpad, special keys, graphics control panel
+- **Safe to turn off:** updaters, game launchers, chat and music apps, Adobe helpers, HP tracking, leftovers whose program is gone
+- **Your choice:** cloud sync, RGB and macro software, graphics overlays, VPNs, printer helpers, anything unknown
+
+**Turn Off All Suggested** handles the safe ones in one click, then offers to close the ones running now. Everything can be turned back on:
+
+- Sign-in apps are switched off the same way Task Manager does it.
+- Scheduled tasks are disabled, not deleted.
+- Services are set to start only when needed. The app remembers how each one was set, in `%APPDATA%\DriverChecker\startup_changes.json`, and restores it when you turn it back on.
+
+Right-click an item to turn it on or off, close it now, open its file location, or search online for what it is.
+
 ## Where graphics driver info comes from
 
 | Maker | Source |
