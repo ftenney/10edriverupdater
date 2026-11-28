@@ -959,6 +959,12 @@ class DriverCheckerApp(tk.Tk):
             elif status == ST_MAKER:
                 g = d["Gpu"]
                 update_text = f"{g['Vendor']} {g['Latest']}" + (f"  ({g['Date']})" if g.get("Date") else "") + " - from maker"
+            elif d.get("Gpu"):
+                g = d["Gpu"]
+                if g.get("Error"):
+                    update_text = f"Couldn't check {g['Vendor']}'s site"
+                elif g.get("Newer") is False:
+                    update_text = f"Newest from {g['Vendor']} ({g['Latest']})"
             tag = {ST_UPDATE: "update", ST_MAKER: "update", ST_PROBLEM: "problem", ST_NODRIVER: "problem",
                    ST_DISABLED: "dim"}.get(status, "ok")
             self.tree.insert("", "end", iid=str(i), tags=(tag,), values=(
