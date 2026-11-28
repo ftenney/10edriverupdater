@@ -32,7 +32,7 @@ import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 from tkinter import messagebox, ttk
 
 APP_NAME = "Driver Checker"
@@ -204,6 +204,21 @@ $v = (Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$key"
 ConvertTo-Json -InputObject @($v) -Compress
 """
 
+RESTORE_SCRIPT = r"""
+try {
+  Checkpoint-Computer -Description 'Before Driver Checker updates' -RestorePointType 'MODIFY_SETTINGS' -WarningAction SilentlyContinue -WarningVariable warn
+  if ($warn) { ConvertTo-Json -InputObject @{ Ok = $false; Error = [string]$warn[0] } -Compress }
+  else { ConvertTo-Json -InputObject @{ Ok = $true } -Compress }
+} catch { ConvertTo-Json -InputObject @{ Ok = $false; Error = $_.Exception.Message } -Compress }
+"""
+
+SIGNATURE_SCRIPT = r"""
+$s = Get-AuthenticodeSignature -LiteralPath '__PATH__'
+ConvertTo-Json -InputObject ([pscustomobject]@{ Status = [string]$s.Status; Signer = [string]$s.SignerCertificate.Subject }) -Compress
+"""
+
+NV_DOWNLOAD_HOSTS = {"us.download.nvidia.com", "international.download.nvidia.com", "download.nvidia.com"}
+
 GUID_RE = re.compile(r"^[0-9a-fA-F-]{36}$")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -314,6 +329,62 @@ class WindowsBackend:
             return latest_intel()
         raise LookupError("Unknown graphics maker.")
 
+    def create_restore_point(self):
+        try:
+            out = self.run(RESTORE_SCRIPT)
+            return out[0] if out else {"Ok": False, "Error": "no answer"}
+        except Exception as error:
+            return {"Ok": False, "Error": str(error)}
+
+    def install_nvidia(self, url, restore_point, on_event):
+        """Downloads NVIDIA's installer, checks NVIDIA signed it, and runs it silently. Returns the exit code."""
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname not in NV_DOWNLOAD_HOSTS:
+            raise RuntimeError(f"Refusing to download from an unexpected address: {url}")
+        if restore_point:
+            on_event({"Stage": "restore-start"})
+            result = self.create_restore_point()
+            on_event({"Stage": "restore", **result})
+
+        folder = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "DriverChecker")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, os.path.basename(parsed.path))
+        if not os.path.exists(path):
+            part = path + ".part"
+            request = urllib.request.Request(url, headers=BROWSER_HEADERS)
+            with urllib.request.urlopen(request, timeout=60) as response, open(part, "wb") as out:
+                total = int(response.headers.get("Content-Length") or 0)
+                done = 0
+                last = 0
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if done - last >= 8 * 1024 * 1024:
+                        last = done
+                        on_event({"Stage": "nv-download", "Done": done, "Total": total})
+            if total and os.path.getsize(part) != total:
+                os.remove(part)
+                raise RuntimeError("The download was cut short. Try again.")
+            os.replace(part, path)
+
+        on_event({"Stage": "nv-verify"})
+        sig = self.run(SIGNATURE_SCRIPT.replace("__PATH__", path.replace("'", "''")))
+        sig = sig[0] if sig else {}
+        if sig.get("Status") != "Valid" or "NVIDIA Corporation" not in (sig.get("Signer") or ""):
+            os.remove(path)
+            raise RuntimeError("The download isn't signed by NVIDIA, so it was deleted and not installed.")
+
+        on_event({"Stage": "nv-install"})
+        code = subprocess.run([path, "-s", "-noreboot"]).returncode
+        try:
+            os.remove(path)  # frees about 1 GB
+        except OSError:
+            pass
+        return code
+
     def amd_software_version(self, device_id):
         """AMD stores its Adrenalin version (like 26.11.2) next to the driver settings."""
         try:
@@ -342,6 +413,8 @@ class DemoBackend:
                     "HardwareIDs": [hwid], "CompatibleIDs": [], "ErrorCode": err}
 
         gpu_ver, gpu_date = ("32.0.15.6614", "2026-10-30") if "u1" in self.installed else ("31.0.15.3623", "2025-06-12")
+        if "nv" in self.installed:
+            gpu_ver, gpu_date = "32.0.16.2140", "2026-11-24"
         wifi_ver, wifi_date = ("23.110.0.5", "2026-09-02") if "u2" in self.installed else ("22.200.0.6", "2024-03-14")
         return [
             dev("NVIDIA GeForce RTX 4060", "DISPLAY", "NVIDIA", gpu_ver, gpu_date, "PCI\\VEN_10DE&DEV_2882"),
@@ -406,13 +479,31 @@ class DemoBackend:
     def latest_driver(self, vendor, card_name):
         time.sleep(0.5)
         if vendor == "NVIDIA":
-            return {"Latest": "621.40", "Date": "2026-11-24", "Url": "https://www.nvidia.com/en-us/drivers/details/288690/"}
+            return {"Latest": "621.40", "Date": "2026-11-24", "Url": "https://www.nvidia.com/en-us/drivers/details/288690/",
+                    "Download": "https://us.download.nvidia.com/Windows/621.40/621.40-desktop-win10-win11-64bit-international-dch-whql.exe",
+                    "Size": "1.04 GB"}
         if vendor == "Intel":
             return {"Latest": "32.0.101.8629", "Date": None, "Url": INTEL_DRIVERS_URL}
         raise LookupError("Demo mode has no data for this maker.")
 
     def amd_software_version(self, device_id):
         return None
+
+    def install_nvidia(self, url, restore_point, on_event):
+        if restore_point:
+            on_event({"Stage": "restore-start"})
+            time.sleep(0.5)
+            on_event({"Stage": "restore", "Ok": True})
+        total = 1040 * 1024 * 1024
+        for i in range(1, 11):
+            time.sleep(0.25)
+            on_event({"Stage": "nv-download", "Done": total * i // 10, "Total": total})
+        on_event({"Stage": "nv-verify"})
+        time.sleep(0.5)
+        on_event({"Stage": "nv-install"})
+        time.sleep(1.5)
+        self.installed.add("nv")
+        return 0
 
 
 # --------------------------------------------------------------------------
@@ -540,7 +631,8 @@ def latest_nvidia(card_name):
     date = datetime.strptime(info["ReleaseDateTime"].strip(), "%a %b %d, %Y").strftime("%Y-%m-%d")
     return {"Latest": info["Version"], "Date": date,
             "Url": info.get("DetailsURL") or GPU_VENDORS["VEN_10DE"][1],
-            "Name": unquote(info.get("Name") or "")}
+            "Name": unquote(info.get("Name") or ""),
+            "Download": info.get("DownloadURL"), "Size": info.get("DownloadURLFileSize")}
 
 
 def latest_amd():
@@ -864,6 +956,7 @@ class DriverCheckerApp(tk.Tk):
         state = "disabled" if busy else "normal"
         for b in (self.scan_btn, self.all_btn, self.none_btn):
             b.config(state=state)
+        self.gpu_btn.config(state="disabled" if busy or not graphics_cards(self.rows) else "normal")
         self.install_btn.config(state="disabled" if busy or not self.selected_updates else "normal")
         self.config(cursor="watch" if busy else "")
         if busy:
@@ -1088,11 +1181,7 @@ class DriverCheckerApp(tk.Tk):
     def start_install(self, confirm=True):
         if self.busy or not self.selected_updates:
             return
-        if not self.backend.is_admin():
-            if messagebox.askyesno(APP_NAME, "Installing drivers needs administrator rights.\n\n"
-                                   "Restart Driver Checker as administrator?"):
-                if self.backend.relaunch_as_admin():
-                    self.destroy()
+        if not self.ensure_admin():
             return
 
         chosen = [d["Update"] for d in self.rows if d.get("Update") and d["Update"]["ID"] in self.selected_updates]
@@ -1117,6 +1206,16 @@ class DriverCheckerApp(tk.Tk):
             return results
 
         self.run_task(work, self._install_done, "Getting ready to install...", progress_mode="determinate")
+
+    def ensure_admin(self):
+        """True if running as admin. Otherwise offers to restart as admin."""
+        if self.backend.is_admin():
+            return True
+        if messagebox.askyesno(APP_NAME, "Installing drivers needs administrator rights.\n\n"
+                               "Restart Driver Checker as administrator?"):
+            if self.backend.relaunch_as_admin():
+                self.destroy()
+        return False
 
     def _install_event(self, ev, total, results):
         stage = ev.get("Stage")
@@ -1187,6 +1286,15 @@ class DriverCheckerApp(tk.Tk):
         newer = [(k, g) for k, g in results.items() if g.get("Newer")]
         for key, g in newer:
             when = f" (released {g['Date']})" if g.get("Date") else ""
+            if g["Vendor"] == "NVIDIA" and g.get("Download"):
+                size = f" ({g['Size']})" if g.get("Size") else ""
+                if messagebox.askyesno(APP_NAME, f"{names.get(key)}\n\nYou have: {g['Installed']}\n"
+                                       f"NVIDIA has: {g['Latest']}{when}\n\n"
+                                       f"Download{size} and install it now?\n\n"
+                                       "Your settings stay as they are. The screen may go black for a "
+                                       "few seconds while the driver switches over."):
+                    self.start_nvidia_install(key, g)
+                    return
             if messagebox.askyesno(APP_NAME, f"{names.get(key)}\n\nYou have: {g['Installed']}\n"
                                    f"{g['Vendor']} has: {g['Latest']}{when}\n\n"
                                    f"Open {g['Vendor']}'s download page?"):
@@ -1209,6 +1317,72 @@ class DriverCheckerApp(tk.Tk):
                         APP_NAME, f"Open {g['Vendor']}'s driver page to check by hand?"):
                     webbrowser.open(g["Url"])
 
+    def start_nvidia_install(self, device_id, g):
+        if self.busy or not self.ensure_admin():
+            return
+        backend = self.backend
+
+        def on_event(ev):
+            self.events.put(lambda: self._nvidia_event(ev, g))
+
+        def work():
+            code = backend.install_nvidia(g["Download"], self.restore_var.get(), on_event)
+            on_event({"Stage": "nv-confirm"})
+            devices = backend.list_devices()
+            card = next((d for d in devices if d.get("DeviceID") == device_id), None)
+            return code, nvidia_version(card.get("Version")) if card else None
+
+        self.nv_notes = []
+        self.run_task(work, lambda r, e: self._nvidia_done(r, e, g), "Getting ready...", progress_mode="determinate")
+
+    def _nvidia_event(self, ev, g):
+        stage = ev.get("Stage")
+        if stage == "restore-start":
+            self.status.config(text="Making a restore point (this can take a minute)...")
+        elif stage == "restore" and not ev.get("Ok"):
+            self.nv_notes.append(f"Restore point not made: {ev.get('Error') or 'unknown reason'}")
+        elif stage == "nv-download":
+            mb, total = ev["Done"] // 1048576, ev["Total"] // 1048576
+            if total:
+                self.progress["value"] = ev["Done"] / ev["Total"] * 100
+                self.status.config(text=f"Downloading NVIDIA {g['Latest']}: {mb} of {total} MB")
+            else:
+                self.status.config(text=f"Downloading NVIDIA {g['Latest']}: {mb} MB")
+        elif stage == "nv-verify":
+            self.progress["value"] = 100
+            self.status.config(text="Checking that NVIDIA signed the download...")
+        elif stage == "nv-install":
+            self.progress.config(mode="indeterminate")
+            self.progress.start(12)
+            self.status.config(text=f"Installing NVIDIA {g['Latest']}. This takes a few minutes; "
+                                    "the screen may go black for a moment.")
+        elif stage == "nv-confirm":
+            self.status.config(text="Checking which driver is installed now...")
+
+    def _nvidia_done(self, result, error, g):
+        notes = "\n\n" + "\n".join(self.nv_notes) if self.nv_notes else ""
+        if error:
+            self.status.config(text="NVIDIA install stopped.")
+            messagebox.showerror(APP_NAME, f"The NVIDIA install stopped: {error}{notes}")
+            return
+        code, now = result
+        if now and version_tuple(now) >= version_tuple(g["Latest"]):
+            self.status.config(text=f"NVIDIA {now} installed.")
+            if messagebox.askyesno(APP_NAME, f"NVIDIA {now} is installed.{notes}\n\n"
+                                   "Restart your PC to finish? (Recommended)"):
+                if self.backend.demo:
+                    messagebox.showinfo(APP_NAME, "Demo mode: this would restart your PC.")
+                else:
+                    subprocess.Popen(["shutdown", "/r", "/t", "5"], creationflags=NO_WINDOW)
+                    self.destroy()
+                    return
+        else:
+            self.status.config(text="The NVIDIA install didn't finish.")
+            messagebox.showwarning(APP_NAME, f"NVIDIA's installer finished (code {code}), but the driver "
+                                   f"is still {now or 'unknown'}.\n\nRestart your PC and scan again. If it's "
+                                   "still old, use 'Check Graphics Driver' to open NVIDIA's page instead." + notes)
+        self.start_full_scan()
+
     def open_device_manager(self):
         self.backend.open_device_manager()
 
@@ -1226,7 +1400,8 @@ class DriverCheckerApp(tk.Tk):
             "  Up to date - Windows Update has nothing newer\n\n"
             "Graphics cards: NVIDIA, AMD and Intel release drivers faster than Windows Update, "
             "so each scan also asks them for their newest driver. Click 'Check Graphics Driver' "
-            "to check again and open the maker's download page.\n\n"
+            "to check again. For NVIDIA it downloads the driver, checks NVIDIA signed it, and "
+            "installs it. For AMD and Intel it opens the maker's download page.\n\n"
             "To undo an update: search the Start menu for 'Create a restore point', "
             "click System Restore, and pick the 'Before Driver Checker updates' point."))
 
