@@ -320,6 +320,18 @@ class WindowsBackend:
     def open_device_manager(self):
         os.startfile("devmgmt.msc")
 
+    def open_device_properties(self, device_id):
+        subprocess.Popen(["rundll32.exe", "devmgr.dll,DeviceProperties_RunDLL", "/DeviceID", device_id])
+
+    def reinstall_device(self, device_id):
+        """Removes the device, then has Windows detect it and set it up again."""
+        for args in (["pnputil", "/remove-device", device_id], ["pnputil", "/scan-devices"]):
+            result = subprocess.run(args, capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW)
+            if result.returncode not in (0, 3010):  # 3010 = restart needed
+                lines = (result.stdout or result.stderr or "").strip().splitlines()
+                raise RuntimeError(lines[-1] if lines else "pnputil failed.")
+        time.sleep(3)  # give Windows a moment to finish setting the device up
+
     def latest_driver(self, vendor, card_name):
         if vendor == "NVIDIA":
             return latest_nvidia(card_name)
@@ -475,6 +487,12 @@ class DemoBackend:
 
     def open_device_manager(self):
         messagebox.showinfo(APP_NAME, "Demo mode: this would open Device Manager.")
+
+    def open_device_properties(self, device_id):
+        messagebox.showinfo(APP_NAME, f"Demo mode: this would open the Device Manager page for\n{device_id}")
+
+    def reinstall_device(self, device_id):
+        time.sleep(1.5)
 
     def latest_driver(self, vendor, card_name):
         time.sleep(0.5)
@@ -885,7 +903,7 @@ class DriverCheckerApp(tk.Tk):
         self.devmgr_btn = Win31Button(row2, text="Device Manager", font=self.font,
                                       command=self.open_device_manager)
         self.devmgr_btn.pack(side="right")
-        self.gpu_btn = Win31Button(row2, text="Check Graphics Driver", font=self.font,
+        self.gpu_btn = Win31Button(row2, text="Install Graphics Driver", font=self.font,
                                    command=self.check_graphics_now, state="disabled")
         self.gpu_btn.pack(side="right", padx=(0, 6))
 
@@ -919,6 +937,12 @@ class DriverCheckerApp(tk.Tk):
         self.tree.bind("<Button-1>", self.on_click)
         self.tree.bind("<Double-1>", lambda e: self.toggle_selected())
         self.tree.bind("<space>", lambda e: self.toggle_selected())
+        self.tree.bind("<Button-3>", self.show_row_menu)
+        self.tree.bind("<Shift-F10>", self.show_row_menu)
+        try:
+            self.tree.bind("<App>", self.show_row_menu)  # the keyboard's menu key (Windows)
+        except tk.TclError:
+            pass
 
         # Details box
         box = tk.LabelFrame(self, text=" Details ", bg=GRAY, fg=BLACK, font=self.font_bold,
@@ -1034,7 +1058,7 @@ class DriverCheckerApp(tk.Tk):
         count = len(updates)
         makers = sorted({g["Vendor"] for g in gpu.values() if g.get("Newer")})
         maker_note = (f" {' and '.join(makers)} also {'have' if len(makers) > 1 else 'has'} a newer graphics driver: "
-                      "click Check Graphics Driver.") if makers else ""
+                      "click Install Graphics Driver.") if makers else ""
         if count:
             self.status.config(text=f"Found {count} driver update(s). Uncheck any you want to skip, then click Install Checked." + maker_note)
         elif makers:
@@ -1139,6 +1163,110 @@ class DriverCheckerApp(tk.Tk):
         self.refresh_list()
         self.install_btn.config(state="normal" if self.selected_updates else "disabled")
 
+    def show_row_menu(self, event):
+        if event.type == tk.EventType.ButtonPress:
+            row = self.tree.identify_row(event.y)
+            x, y = event.x_root, event.y_root
+        else:  # keyboard: menu key or Shift+F10
+            sel = self.tree.selection()
+            row = sel[0] if sel else ""
+            bbox = self.tree.bbox(row) if row else None
+            x = self.tree.winfo_rootx() + (bbox[0] + 40 if bbox else 40)
+            y = self.tree.winfo_rooty() + (bbox[1] + bbox[3] if bbox else 40)
+        if not row:
+            return
+        self.tree.selection_set(row)
+        self.tree.focus(row)
+        d = self.rows[int(row)]
+        status = device_status(d, self.checked)
+        u, g = d.get("Update"), d.get("Gpu")
+        state = "disabled" if self.busy else "normal"
+
+        menu = tk.Menu(self, tearoff=0, bg=GRAY, fg=BLACK, activebackground=NAVY, activeforeground=WHITE,
+                       disabledforeground=DARK, font=self.font, relief="raised", bd=2)
+        if u:
+            menu.add_command(label="Install this update", font=self.font_bold, state=state,
+                             command=lambda: self.start_install(only=[u["ID"]]))
+            picked = u["ID"] in self.selected_updates
+            menu.add_command(label="Uncheck (skip this update)" if picked else "Check (include in Install Checked)",
+                             state=state, command=lambda: self.toggle_row(row))
+        if g and g.get("Newer"):
+            bold = self.font if u else self.font_bold
+            if g["Vendor"] == "NVIDIA" and g.get("Download"):
+                menu.add_command(label=f"Install NVIDIA driver {g['Latest']} (newest, from NVIDIA)", font=bold,
+                                 state=state, command=lambda: self.confirm_nvidia_install(d.get("DeviceID"), g))
+            else:
+                menu.add_command(label=f"Get {g['Vendor']} driver {g['Latest']} (opens their site)",
+                                 font=bold, command=lambda: self.open_url(g["Url"]))
+        if not u and not (g and g.get("Newer")) and (d.get("Version") or status in (ST_PROBLEM, ST_NODRIVER)):
+            text = "No newer driver found" if self.checked else "Not checked yet: click Scan for Updates"
+            menu.add_command(label=text, state="disabled")
+
+        if (d.get("ErrorCode") or 0) not in (0, 22, 29) and d.get("DeviceID"):
+            menu.add_command(label="Reinstall this device (fixes many errors)", state=state,
+                             command=lambda: self.start_reinstall(d))
+        if d.get("HardwareIDs") or d.get("Version"):
+            menu.add_separator()
+            menu.add_command(label="Open in Device Manager",
+                             command=lambda: self.backend.open_device_properties(d.get("DeviceID")))
+            menu.add_command(label="Copy hardware ID", command=lambda: self.copy_text(
+                (d.get("HardwareIDs") or [d.get("DeviceID")])[0]))
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def copy_text(self, text):
+        self.clipboard_clear()
+        self.clipboard_append(text or "")
+        self.status.config(text=f"Copied: {text}")
+
+    def open_url(self, url):
+        if self.backend.demo:
+            messagebox.showinfo(APP_NAME, f"Demo mode: this would open {url}")
+        else:
+            webbrowser.open(url)
+
+    def confirm_nvidia_install(self, device_id, g):
+        size = f" ({g['Size']})" if g.get("Size") else ""
+        if messagebox.askyesno(APP_NAME, f"You have: {g['Installed']}\nNVIDIA has: {g['Latest']}\n\n"
+                               f"Download{size} and install it now?\n\n"
+                               "Your settings stay as they are. The screen may go black for a "
+                               "few seconds while the driver switches over."):
+            self.start_nvidia_install(device_id, g)
+
+    def start_reinstall(self, d):
+        if self.busy or not self.ensure_admin():
+            return
+        name = d.get("Name") or "this device"
+        if not messagebox.askyesno(APP_NAME, f"Reinstall {name}?\n\nWindows removes the device, then finds it "
+                                   "again and sets it up fresh. This fixes many device errors. The device stops "
+                                   "working for a few seconds."):
+            return
+        device_id = d.get("DeviceID")
+
+        def work():
+            self.backend.reinstall_device(device_id)
+            devices = self.backend.list_devices()
+            return next((x for x in devices if x.get("DeviceID") == device_id), None)
+
+        def done(after, error):
+            if error:
+                messagebox.showerror(APP_NAME, f"Reinstalling {name} stopped: {error}")
+                return
+            code = (after or {}).get("ErrorCode") or 0
+            if after and not code:
+                messagebox.showinfo(APP_NAME, f"{name} is working now.")
+            elif after:
+                messagebox.showwarning(APP_NAME, f"{name} still has a problem: "
+                                       f"{DEVICE_ERRORS.get(code, f'code {code}')}\n\nRestart your PC and scan again.")
+            else:
+                messagebox.showinfo(APP_NAME, f"Windows hasn't found {name} again yet. Restart your PC and scan again.")
+            self.start_full_scan()
+
+        self.run_task(work, done, f"Reinstalling {name}...")
+
     def check_all(self):
         self.selected_updates = {d["Update"]["ID"] for d in self.rows if d.get("Update")}
         self.refresh_list()
@@ -1188,13 +1316,13 @@ class DriverCheckerApp(tk.Tk):
         if vendor and (d.get("Class") or "").upper() == "DISPLAY":
             g = d.get("Gpu")
             if not g:
-                lines.append(f"Not checked with {vendor} yet. Click 'Check Graphics Driver'.")
+                lines.append(f"Not checked with {vendor} yet. Click 'Install Graphics Driver'.")
             elif g.get("Error"):
                 lines.append(f"Couldn't check {vendor}'s site: {g['Error']}")
             elif g.get("Newer"):
                 when = f", released {g['Date']}" if g.get("Date") else ""
                 lines.append(f"{vendor} has a newer driver: {g['Latest']}{when}. You have {g['Installed']}. "
-                             "Click 'Check Graphics Driver' to get it.")
+                             "Click 'Install Graphics Driver' or right-click this row to get it.")
             elif g.get("Newer") is False:
                 lines.append(f"Checked with {vendor}: you have their newest driver ({g['Latest']}).")
             if g and g.get("Note"):
@@ -1205,13 +1333,14 @@ class DriverCheckerApp(tk.Tk):
 
     # ---- installing ----
 
-    def start_install(self, confirm=True):
-        if self.busy or not self.selected_updates:
+    def start_install(self, confirm=True, only=None):
+        wanted = set(only) if only else self.selected_updates
+        if self.busy or not wanted:
             return
         if not self.ensure_admin():
             return
 
-        chosen = [d["Update"] for d in self.rows if d.get("Update") and d["Update"]["ID"] in self.selected_updates]
+        chosen = [d["Update"] for d in self.rows if d.get("Update") and d["Update"]["ID"] in wanted]
         chosen = list({u["ID"]: u for u in chosen}.values())
         if confirm:
             names = "\n".join(f"  -  {u.get('Title')}" for u in chosen[:12])
@@ -1407,7 +1536,7 @@ class DriverCheckerApp(tk.Tk):
             self.status.config(text="The NVIDIA install didn't finish.")
             messagebox.showwarning(APP_NAME, f"NVIDIA's installer finished (code {code}), but the driver "
                                    f"is still {now or 'unknown'}.\n\nRestart your PC and scan again. If it's "
-                                   "still old, use 'Check Graphics Driver' to open NVIDIA's page instead." + notes)
+                                   "still old, use 'Install Graphics Driver' to open NVIDIA's page instead." + notes)
         self.start_full_scan()
 
     def open_device_manager(self):
@@ -1419,6 +1548,8 @@ class DriverCheckerApp(tk.Tk):
             "which newer drivers exist for your exact hardware.\n\n"
             "2. Updates come checked. Uncheck any you want to skip (click the [X]).\n\n"
             "3. Install Checked makes a restore point, then downloads and installs each update.\n\n"
+            "Right-click any device to install just its update, reinstall a broken device, "
+            "or open it in Device Manager.\n\n"
             "Status meanings:\n"
             "  Update ready - Windows Update has a newer driver for this device\n"
             "  Maker update - NVIDIA, AMD or Intel has a newer graphics driver\n"
@@ -1426,7 +1557,7 @@ class DriverCheckerApp(tk.Tk):
             "  No driver - Windows has no driver installed for this device\n"
             "  Up to date - Windows Update has nothing newer\n\n"
             "Graphics cards: NVIDIA, AMD and Intel release drivers faster than Windows Update, "
-            "so each scan also asks them for their newest driver. Click 'Check Graphics Driver' "
+            "so each scan also asks them for their newest driver. Click 'Install Graphics Driver' "
             "to check again. For NVIDIA it downloads the driver, checks NVIDIA signed it, and "
             "installs it. For AMD and Intel it opens the maker's download page.\n\n"
             "To undo an update: search the Start menu for 'Create a restore point', "

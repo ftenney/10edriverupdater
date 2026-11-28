@@ -10,7 +10,8 @@ A small, free driver updater for Windows with a Windows 3.11-style window. No ad
 2. Asks Windows Update which newer drivers exist for your exact hardware, and matches each one to your devices by hardware ID.
 3. Flags devices that have errors or no driver.
 4. Makes a restore point, then downloads and installs the updates you check.
-5. Checks your graphics card with its maker, since NVIDIA, AMD, and Intel release drivers faster than Windows Update. Cards with a newer driver show **Maker update**. **Check Graphics Driver** then installs NVIDIA drivers for you, or opens the AMD or Intel download page.
+5. Checks your graphics card with its maker, since NVIDIA, AMD, and Intel release drivers faster than Windows Update. Cards with a newer driver show **Maker update**. **Install Graphics Driver** then installs NVIDIA drivers for you, or opens the AMD or Intel download page.
+6. Right-click any device to install just its update, reinstall a broken device, open it in Device Manager, or copy its hardware ID.
 
 ## How the NVIDIA install works
 
